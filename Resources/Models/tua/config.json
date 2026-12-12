@@ -1,0 +1,21 @@
+{
+ "model_type": "tua-1",
+ "architecture": "element-pointer transformer",
+ "d_model": 192,
+ "num_layers": 6,
+ "num_heads": 4,
+ "ffn_dim": 768,
+ "max_instruction_tokens": 40,
+ "max_elements": 48,
+ "max_history": 8,
+ "ngram_buckets": 8192,
+ "trainable_parameters": 4667373,
+ "frozen_lexicon": "cu/assets/needle2_embeddings.npy (8192 x 512, Needle 2, Apache-2.0)",
+ "actions": [
+  "click",
+  "type",
+  "scroll_up",
+  "scroll_down",
+  "done"
+ ]
+}

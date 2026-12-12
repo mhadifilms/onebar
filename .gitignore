@@ -1,0 +1,17 @@
+.build/
+.swiftpm/
+out/
+.qa/
+.worktrees/
+.env
+.env.*
+*.p8
+*.p12
+*.keychain-db
+.DS_Store
+Resources/Models/**/*.safetensors
+Resources/Models/**/*.npy
+Resources/Models/**/*.model
+Resources/Models/**/*.vocab
+Resources/Models/**/tokenizer.json
+Resources/Models/**/*.part
