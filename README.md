@@ -1,10 +1,10 @@
 # onebar
 
-Press **⌘Space** to find something on your Mac or tell an app what you want to do. Type `link I copied from Slack` to get a link back. Select a paragraph in Notes and type `ask Maya on Slack if she can review this` to preview a draft with that paragraph included.
+Press **⌘Space** to find something on your Mac or control an app. With Clock open, type `Clock stopwatch` to switch tabs, then `Clock start` to start the stopwatch. You can review each action before onebar clicks.
 
-[Download for Apple silicon](https://github.com/mhadifilms/onebar/releases/download/v0.1.0/onebar-0.1.0-macos-arm64.zip) · [28-second demo](https://github.com/mhadifilms/onebar/releases/download/v0.1.0/onebar-launch.mp4) · [Build from source](#build-from-source)
+[Download for Apple silicon](https://github.com/mhadifilms/onebar/releases/download/v0.1.0/onebar-0.1.0-macos-arm64.zip) · [Watch the demo](https://github.com/mhadifilms/onebar/releases/download/v0.1.0/onebar-launch.mp4) · [Build from source](#build-from-source)
 
-[![onebar recognizes Maya as the recipient in Slack and offers to preview the selected text](docs/onebar.png)](https://github.com/mhadifilms/onebar/releases/download/v0.1.0/onebar-launch.mp4)
+[![onebar in dark mode, showing Sam as the Slack recipient and the draft “can you review the cut?”](docs/onebar.png)](https://github.com/mhadifilms/onebar/releases/download/v0.1.0/onebar-launch.mp4)
 
 ## Install
 
@@ -25,15 +25,17 @@ The first release is a prototype for **macOS 26 or later on Apple silicon**. It 
 | `~/Documents/` or `find storyboard in Downloads` | Browse a folder or search for a file. |
 | `YouTube link from Slack` | Find a link onebar remembered when you copied it from Slack. |
 | `cipyright emoji` | Find ©️ even with a typo. |
-| `Slack #film` or `Slack @ma` | Look for accessible channels or people in the running app. |
-| `ask Maya on Slack when she is in the office` | Review the wording and recipient. You send the draft in Slack. |
+| `Clock stopwatch`, then `Clock start` | Confirm each control in turn to start the stopwatch in Clock. |
+| `search Font Book for Avenir` | Filter the fonts installed on your Mac. |
+| `Slack #stu` or `Slack @sa` | Look for accessible channels or people in the running app. |
+| `ask Sam on Slack if he can review the cut` | Review the wording and recipient. You send the draft in Slack. |
 | `ask ChatGPT to summarize this` | Preview a prompt with your selected text. |
-| `add color grade task to Todoist` | Open the task composer and try to fill the title. You save it there. |
-| `meet Maya tomorrow at 10am for 30 min` | Review a calendar block. Confirm to save it to your default calendar without inviting anyone. |
+| `add a task to book the studio in Todoist` | Open the task composer and try to fill the title. You save it there. |
+| `meet Sam Friday at 2pm for 45 min` | Review a calendar block. Confirm to save it to your default calendar without inviting anyone. |
 
 **↑↓** selects a result. **Tab** completes it. **Return** performs the displayed action. **Esc** goes back or closes the panel. In a message, click the app, recipient or message to edit it. **⌥Return** reveals files in Finder. **⇧⌘Delete** removes a saved clipboard entry.
 
-The recording shows onebar running on macOS with sample files, clipboard entries, contacts and selected text. It stops at review for messages and events.
+In the demo, onebar uses macOS Accessibility to start the stopwatch in Clock and search Font Book. The Slack examples, clipboard entry and files use sample data. The message and calendar event stop at review.
 
 ## What stays on your Mac
 
