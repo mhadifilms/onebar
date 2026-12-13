@@ -323,6 +323,34 @@ extension BackgroundTests {
         panel.onDelete()
         XCTAssertEqual(ui.jobs.entries.count,3)
         XCTAssertTrue(launches.isEmpty)
+
+        // A new query must not make the oldest running write a stop target.
+        panel.setText("")
+        let hold:WorkQueue.Operation={_ in
+            try await Task.sleep(nanoseconds:5_000_000_000)
+            return .opened
+        }
+        let write=try ui.jobs.enqueue(name:"Write",key:42,lane:.control,work:hold,show:{_ in})
+        let read=try ui.jobs.enqueue(name:"Read",key:43,lane:.read,work:hold,show:{_ in})
+        panel.setText("18% of 240")
+        panel.onStop()
+        XCTAssertTrue(panel.last.status.hasPrefix("Queue"))
+        XCTAssertEqual(ui.jobs.entry(write)?.stage,.running)
+        XCTAssertEqual(ui.jobs.entry(read)?.stage,.running)
+        panel.onMove(1)
+        panel.onStop()
+        XCTAssertEqual(ui.jobs.entry(read)?.stage,.stopping)
+        XCTAssertEqual(ui.jobs.entry(write)?.stage,.running)
+        panel.onQueue()
+        panel.setText("search Slack for review")
+        panel.onAccept()
+        let following=try XCTUnwrap(ui.jobs.entries.last)
+        XCTAssertEqual(following.stage,.waiting)
+        panel.onStop()
+        XCTAssertEqual(following.stage,.stopped)
+        XCTAssertEqual(ui.jobs.entry(write)?.stage,.running)
+        ui.jobs.stop(write)
+        try await wait {ui.jobs.entries.allSatisfy{!$0.stage.active}}
     }
 }
 

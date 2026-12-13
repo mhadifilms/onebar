@@ -99,6 +99,12 @@ final class ContentTests:XCTestCase {
     func testFilesAndInvalidation() async throws {
         let root=try folder(),fm=FileManager.default
         defer {try? fm.removeItem(at:root)}
+        var scanBudget=ContentScan(folder:root,query:q("file containing lavender"))
+        XCTAssertEqual(scanBudget.seconds+scanBudget.warmupAllowance,70)
+        scanBudget.seconds=50
+        XCTAssertEqual(scanBudget.warmupAllowance,20)
+        scanBudget.seconds=5
+        XCTAssertEqual(scanBudget.warmupAllowance,0)
         let cache=ContentCache()
         func scan(_ input:String) async throws -> [FileHit] {
             try await ContentScan(folder:root,query:q(input),cache:cache).run{_ in}.matches

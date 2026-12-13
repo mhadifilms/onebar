@@ -47,7 +47,7 @@ onebar 0.2.0 is a prototype for **macOS 26 or later on Apple silicon**. It inclu
 | `add a task to book the studio in Todoist` | Review the task. onebar can add it if the app exposes an unambiguous task form. |
 | `meet Sam Friday at 2pm for 45 min` | Review a calendar block. Confirm to save it to your default calendar without inviting anyone. |
 
-**↑↓** selects a result. **Tab** completes it. **Return** performs the displayed action. **Esc** goes back or closes the panel. In a message, click the app, recipient or message to edit it. **⌥Return** reveals files in Finder. **⇧⌘Delete** removes a saved clipboard entry. Press **⌘J** to check queued searches and actions. Press **⌘.** to stop a selected job.
+**↑↓** selects a result. **Tab** completes it. **Return** performs the displayed action. **Esc** goes back or closes the panel. In a message, click the app, recipient or message to edit it. **⌥Return** reveals files in Finder. **⇧⌘Delete** removes a saved clipboard entry. Press **⌘J** to check queued searches and actions. **⌘.** stops the selected job or the one you just started. Once you type another query, **⌘.** opens the queue so you can choose which job to stop.
 
 Use **⇧←** or **⇧→** to extend a selection. Hold **⌥** with those keys to select a word at a time. **⌘A**, **⌘X**, **⌘C**, **⌘V**, **⌘Z** and **⇧⌘Z** work in the search field. With no text selected, **⌘C** copies the inline answer.
 

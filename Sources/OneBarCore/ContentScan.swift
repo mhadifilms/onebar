@@ -104,6 +104,9 @@ struct ContentScan {
     let query:LocalQuery
     var limit = Int.max
     var seconds = 30.0
+    // A queued scan has 90 seconds, including thumbnails and PDF rendering.
+    // Reserve at least 20 seconds after the initial Vision model warmup.
+    var warmupAllowance:TimeInterval { seconds >= 30 ? max(0,70-seconds) : 0 }
     var cache = ContentCache()
     var mediaOnly=false
     var locations=SearchLocations()
@@ -164,13 +167,13 @@ struct ContentScan {
             if let ready=await cache.lookup(source) {result=ready}
             else {
                 let started=Date()
-                let warmup=firstMedia && source.kind != .text && seconds>=30
-                result=try await ContentReader.read(source,until:warmup ? deadline.addingTimeInterval(60) : deadline)
+                let warmup=firstMedia && source.kind != .text ? warmupAllowance : 0
+                result=try await ContentReader.read(source,until:deadline.addingTimeInterval(warmup))
                 // On a fresh install Vision may compile its on-device models
                 // for longer than the entire ordinary folder budget.
-                if warmup && -started.timeIntervalSinceNow>2 {
+                if warmup>0 && -started.timeIntervalSinceNow>2 {
                     firstMedia=false
-                    deadline.addTimeInterval(min(60,-started.timeIntervalSinceNow))
+                    deadline.addTimeInterval(min(warmup,-started.timeIntervalSinceNow))
                 }
                 try Task.checkCancellation()
                 guard source == ContentReader.Source(item.url,under:root) else {continue}

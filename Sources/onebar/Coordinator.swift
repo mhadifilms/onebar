@@ -1303,7 +1303,13 @@ import UniformTypeIdentifiers
     private func stopJob() {
         if phase == .queue {
             if case .job(let id)=selected?.action {jobs.stop(id)}
-        } else if let id=jobs.ordered.first(where:{$0.stage.active})?.id {jobs.stop(id)}
+        } else if let id=followingJob, palette.last.jobs.contains(where:{$0.id==id && $0.active}) {
+            jobs.stop(id)
+        } else if jobs.entries.contains(where:{$0.stage.active}) {
+            // Typing a new query detaches it from the previous job. Never
+            // guess which app operation the user wants to interrupt.
+            toggleQueue()
+        }
     }
     private func enqueue(_ pick:Suggestion,name:String,key:String,lane:WorkQueue.Lane,folder:URL? = nil,work:@escaping WorkQueue.Operation) {
         let original=raw
