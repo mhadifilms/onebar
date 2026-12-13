@@ -351,11 +351,66 @@ extension BackgroundTests {
         XCTAssertEqual(ui.jobs.entry(write)?.stage,.running)
         ui.jobs.stop(write)
         try await wait {ui.jobs.entries.allSatisfy{!$0.stage.active}}
+
+        let later=(1...60).map { n -> UIControl in
+            var x=node("Effect \(n)",role:"AXMenuItem");x.menu="Video";x.pressed=true
+            return x
+        }
+        let wide=MockApp([[node("Zoom")]+later])
+        ui.connect={ _ in wide.executor() }
+        panel.setText("list commands in Writer")
+        panel.onAccept()
+        try await wait {panel.last.actionFilter != nil}
+        XCTAssertEqual(panel.last.rows.count,6)
+        let reads=wide.reads
+        panel.setText("video 56")
+        XCTAssertEqual(panel.last.rows.map(\.title),["Effect 56"])
+        panel.onAccept()
+        XCTAssertTrue(panel.last.reviewing)
+        panel.onCancel()
+        XCTAssertFalse(panel.last.reviewing)
+        XCTAssertEqual(panel.text,"video 56")
+        panel.setText("987+654")
+        XCTAssertTrue(panel.last.rows.isEmpty)
+        XCTAssertFalse(panel.last.allowJev)
+        panel.onCancel()
+        XCTAssertEqual(panel.text,"list commands in Writer")
+        XCTAssertNil(panel.last.actionFilter)
+        XCTAssertEqual(wide.reads,reads)
+        XCTAssertTrue(wide.operations.isEmpty)
+
+        let display=MockApp([[blank,node("Design review",role:"AXStaticText"),node("Design meeting",role:"AXStaticText")]])
+        ui.connect={_ in display.executor()}
+        panel.setText("count visible mentions of design in Writer")
+        panel.onAccept()
+        try await wait {panel.last.rows.first?.id=="app-count"}
+        XCTAssertEqual(panel.last.rows.first?.title,"2 visible matches")
+        XCTAssertTrue(panel.last.rows.first?.detail.contains("Current window only")==true)
+        XCTAssertTrue(display.operations.isEmpty)
+        XCTAssertTrue(launches.isEmpty)
     }
 }
 
 extension BackgroundTests {
     func testAppSearchIntent() throws {
+        for (q,request) in [("how many tasks are due today in Todoist",UIRequest.browse(.today)),
+                            ("count upcoming tasks in Writer",.browse(.upcoming)),
+                            ("count mentions of launch in Slack",.search("launch")),
+                            ("how many messages about film in Messenger?",.search("film")),
+                            ("how many matches for design in Rocket Notebook",.search("design"))] {
+            let first=planned(q).first
+            guard case .ui(_,let actual)=first?.action else {XCTAssertTrue(false,q);continue}
+            XCTAssertEqual(actual,request,q)
+            XCTAssertEqual(first?.searchFilter?.countOnly,true,q)
+        }
+        let filter=AppSearchFilter(countOnly:true)
+        let messages=AppHit.visible("clip",in:view([node("Clip one",role:"AXStaticText"),
+                                                      node("Clip two",role:"AXStaticText")]),resultsOnly:false)
+        if case .count(let n,let scope)=filter.apply(to:.matches(messages,"Current window only")) {
+            XCTAssertEqual(n,2);XCTAssertEqual(scope,"Current window only")
+        } else {XCTAssertTrue(false,"Kept private rows for a count")}
+        guard case .handoff=filter.apply(to:.handoff("No access",nil)) else {XCTAssertTrue(false,"Missing data counted as zero");return}
+        XCTAssertFalse(planned("search Writer for count matches for project").first?.searchFilter?.countOnly==true)
         let queries:[(String,String,String)]=[
             ("search Slack for rough cut","Slack","rough cut"),
             ("find messages about the edit in Slack","Slack","edit"),

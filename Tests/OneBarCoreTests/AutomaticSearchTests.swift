@@ -9,8 +9,13 @@ import CryptoKit
 final class AutomaticSearchTests:XCTestCase {
     private let fm=FileManager.default
     private func folder() throws -> URL {
+        // A UUID ending in 15 consecutive digits across two groups can
+        // trigger the payment-card detector on a legitimate test folder.
+        let suffix=UUID().uuidString.map { c in
+            c.wholeNumberValue.map { Character(UnicodeScalar(103+$0)!) } ?? c
+        }
         let root=fm.temporaryDirectory.resolvingSymlinksInPath()
-            .appendingPathComponent("onebar test "+UUID().uuidString,isDirectory:true)
+            .appendingPathComponent("onebar test "+String(suffix),isDirectory:true)
         try fm.createDirectory(at:root,withIntermediateDirectories:false)
         return root
     }

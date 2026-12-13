@@ -66,7 +66,21 @@ import UniformTypeIdentifiers
     private var resultTerm:String?
     private var sheetPreview:NSImage?
     private var displayedFolder:URL?
-    private var directoryPage:([Suggestion],Int,String)?
+    private var reviewPage:([Suggestion],Int,String)?
+    private struct ActionList {
+        let name:String
+        let entries:[(item:Suggestion,key:String)]
+        init(app:DesktopApp,items:[Suggestion]) {
+            name=app.name
+            entries=items.map { item in
+                let path:String
+                if case .live(_,let node)=item.action {path=node.menu} else {path=""}
+                return (item,(item.row.title+" "+path).norm)
+            }
+        }
+    }
+    private var actionList:ActionList?
+    private var completedApp:URL?
     private var dialogOwner: NSRunningApplication?
     private var folderPickerID = 0
 
@@ -168,7 +182,7 @@ import UniformTypeIdentifiers
     private func resetRows() {
         basics = []; clips = []; docs = []; controls = []; results = []; contentRows = []
         decision = nil; query = nil; status = ""; quantitative=false
-        pendingReference = nil; previewText = nil; resultTerm=nil; directoryPage = nil; sheetPreview=nil;displayedFolder=nil
+        pendingReference = nil; previewText = nil; resultTerm=nil; reviewPage = nil; actionList=nil; completedApp=nil; sheetPreview=nil;displayedFolder=nil
         selection = 0; firstVisible = 0; moved = false; localResultsReady = false
     }
     func dismiss(restoringFocus:Bool = true) {
@@ -182,11 +196,15 @@ import UniformTypeIdentifiers
     }
     private func cancel() {
         if phase == .queue {toggleQueue();return}
-        if phase == .review,let page = directoryPage {
+        if phase == .review,let page = reviewPage {
             stopSearch()
             phase = .choice; results = page.0; selection = page.1;status = page.2
-            previewText = nil; directoryPage = nil
+            previewText = nil; reviewPage = nil
             paint();return
+        }
+        if phase == .choice,actionList != nil {
+            palette.replaceText(raw,selectAll:true)
+            changed(raw);return
         }
         if let draft = editing {
             if phase == .search && !panelBusy {
@@ -238,8 +256,23 @@ import UniformTypeIdentifiers
     }
 
     private func typed(_ text:String) {
-        if editing != nil { updatePart(text) }
+        if let actions=actionList,phase == .choice || phase == .review {
+            filterActions(actions,text:text)
+        } else if editing != nil { updatePart(text) }
         else { changed(text) }
+    }
+
+    // Filter a single observation locally. The executor still re-reads the
+    // window and verifies the chosen control at the point of confirmation.
+    private func filterActions(_ actions:ActionList,text:String) {
+        phase = .choice;reviewPage=nil
+        let terms=text.norm.words
+        results=actions.entries.compactMap { entry in
+            terms.allSatisfy { entry.key.contains($0) } ? entry.item : nil
+        }
+        selection=0;firstVisible=0
+        status=results.isEmpty ? "No matching actions in \(actions.name)" : ""
+        paint()
     }
 
     private func previousPart() {
@@ -628,8 +661,9 @@ import UniformTypeIdentifiers
                 self.controls += ranked.filter { ($0.score >= 38 || focus.isEmpty) && unique.insert($0.node.key).inserted }.map { match in
                     var node=match.node
                     node.origin=WindowIdentity(view)
+                    let detail=node.checked.map { $0 ? "On" : "Off" } ?? "Visible control"
                     return Suggestion(.live(app,node),focus.isEmpty ? 103 : min(148,46+match.score),
-                               "live:\(match.node.id)",match.node.label,"\(app.name) · Visible control",app:app.url,verb:"Review",
+                               "live:\(match.node.id)",match.node.label,"\(app.name) · \(detail)",app:app.url,verb:"Review",
                                completion:app.name+" "+match.node.label)
                 }
                 self.merge()
@@ -650,6 +684,7 @@ import UniformTypeIdentifiers
         // Only offer a one-off check after automatic search has finished.
         // A fast Return must never open an unexpected folder picker.
         if filePending || contentPending || !localResultsReady || !contentRows.isEmpty ||
+            basics.contains(where: { if case .ui = $0.action {return true};return false }) ||
             clips.contains(where:{$0.action.route == .clipboard}) ||
             docs.contains(where:{$0.contentSource != nil || $0.row.id.hasPrefix("file:")}) {
             list.removeAll { row in
@@ -737,10 +772,13 @@ import UniformTypeIdentifiers
         if phase != .queue {
             ui.jobCount=jobs.entries.count
             let limit=results.isEmpty ? 3 : 1
+            let displayingControl:Bool
+            if case .live=selected?.action {displayingControl=true} else {displayingControl=false}
             ui.jobs=jobs.ordered.filter { entry in
                 // A completed result already occupies the panel. Keep its
                 // entry in ⌘J and leave room for other work in progress.
-                selected?.resultText == nil || entry.stage.active
+                entry.stage.active || (selected?.resultText == nil && selected?.row.id != "app-count" &&
+                                       !displayingControl && actionList == nil && completedApp == nil)
             }.prefix(limit).map { entry in
                 PanelState.Job(id:entry.id,name:entry.name,detail:entry.detail,symbol:entry.stage.icon,active:entry.stage.active)
             }
@@ -759,6 +797,7 @@ import UniformTypeIdentifiers
         }
         ui.sheet=sheetPreview
         ui.status = status
+        if phase == .completed {ui.resultApp=completedApp}
         ui.busy = panelBusy || (waiting && (filePending || contentPending)) || (phase == .scanning && status.hasPrefix("Reading"))
         ui.inlineAnswer = phase == .search && selected?.row.id=="inline-answer"
         if ui.inlineAnswer {ui.footer="⌘C Copy result"}
@@ -773,6 +812,10 @@ import UniformTypeIdentifiers
         if case .sheet = selected?.action {ui.allowJev=false}
         ui.canComplete = selected?.completion != nil
         ui.canGoBack = [.review,.handoff,.choice,.scanning,.queue].contains(phase)
+        if let actions=actionList {
+            ui.actionFilter="Filter actions in \(actions.name)"
+            if phase == .choice {ui.footer="↑↓ Select    ↩ Review    esc Back"}
+        }
         if phase == .queue {ui.footer="↑↓ Select    ⌘. Stop    ⇧⌘⌫ Dismiss    esc Back"}
         if phase == .scanning {ui.footer = "Esc  Back to search"}
         if phase == .search, let q = query {
@@ -787,7 +830,7 @@ import UniformTypeIdentifiers
                         (ui.canComplete ? "Tab Browse    ⌥↩ Reveal in Finder" : "⌥↩ Reveal in Finder")
                 case .emoji: ui.footer = "↩ Copy symbol"
                 case .ui(let app,.search):
-                    ui.footer = "↩ Search \(app.name) in the background    ⌘J Jobs"
+                    ui.footer = pick.searchFilter?.visibleOnly==true ? "↩ Read the current window only" : "↩ Search \(app.name) in the background    ⌘J Jobs"
                 case .ui(_, .browse(let collection)):
                     ui.footer = collection.taskView ? "↩ Read the task list in onebar" : "↩ Read available items without opening conversations"
                 case .ui(let app,.message(let target,let body)):
@@ -883,7 +926,7 @@ import UniformTypeIdentifiers
 
     private func preview(_ pick:Suggestion) {
         guard case .ui(_,let request) = pick.action, let kind = request.reference else {return}
-        if phase == .choice,pick.message != nil {directoryPage = (results,selection,status)}
+        if phase == .choice,pick.message != nil {reviewPage = (results,selection,status)}
         stopSearch()
         let current = generations
         let source = originalSource
@@ -947,7 +990,7 @@ import UniformTypeIdentifiers
 
     private func review(_ pick:Suggestion,verb:String,note:String) {
         stopSearch()
-        if phase == .choice,pick.message != nil,directoryPage == nil {directoryPage = (results,selection,status)}
+        if phase == .choice,(pick.message != nil || actionList != nil),reviewPage == nil {reviewPage = (results,selection,status)}
         phase = .review
         var row = pick
         if case .ui(let app,.message(let name,let body)) = row.action, !body.isEmpty && pick.included == nil {
@@ -1364,7 +1407,7 @@ import UniformTypeIdentifiers
                 return try await executor.choose(choice,body:request.draft ?? "")
             case nil:
                 if case .search=request {progress("Searching \(app.name)…")}
-                let outcome=try await executor.run(request,confirmedTask:reviewed)
+                let outcome=try await executor.run(request,confirmedTask:reviewed,visibleOnly:pick.searchFilter?.visibleOnly==true)
                 return pick.searchFilter?.apply(to:outcome) ?? outcome
             }
         }
@@ -1386,7 +1429,7 @@ import UniformTypeIdentifiers
         let original = raw
         stopSearch()
         phase = .working
-        editing = nil;pendingReference = nil;previewText = nil;directoryPage = nil
+        editing = nil;pendingReference = nil;previewText = nil;reviewPage = nil
         palette.hide()
         switch pick.action {
         case .open,.ui,.web,.file,.live: dialogOwner = nil
@@ -1438,6 +1481,12 @@ import UniformTypeIdentifiers
             paint()
         case .files(let hits,let message):
             handoff(message,original:original,items:hits.map(\.row))
+        case .count(let n,let source):
+            let unit=n == 1 ? "match" : "matches"
+            let title=pick.searchFilter?.visibleOnly==true ? "\(n) visible \(unit)" : "\(n) \(unit) returned"
+            let item=Suggestion(.copy(String(n)),100,"app-count",title,source,icon:"number",
+                                app:pick.row.application,verb:"Copy")
+            handoff("Counted distinct results available to onebar",original:original,items:[item])
         case .matches(let hits,let message):
             let source=pick.row.application
             let items=hits.enumerated().map { index,hit in
@@ -1469,18 +1518,27 @@ import UniformTypeIdentifiers
             if palette.visible {handoff("Done",original:"",items:[]);phase = .completed;paint()}
             else {dismiss()}
         case .prepared(let note):
-            handoff(note,original:"",items:[])
+            if case .live(let app,_)=pick.action {
+                handoff(note,original:original,items:[])
+                completedApp=app.url
+            } else {handoff(note,original:"",items:[])}
             phase = .completed
             paint()
-        case .choose(let options,_):
+        case .choose(let options,let query):
             guard case .ui(let app,_) = pick.action else {dismiss();return}
-            let items = options.prefix(6).map { node in
+            let items = options.map { node in
                 var detail=node.menu.isEmpty ? app.name : "\(app.name) · \(node.menu)"
+                if let on=node.checked {detail+=on ? " · On" : " · Off"}
                 if let key=node.shortcut {detail+="    "+key.display}
                 return Suggestion(.live(app,node),100,"confirm:"+node.id,node.label,detail,app:app.url,verb:"Review")
             }
             handoff("Available in \(app.name)",original:original,items:items)
-            if items.count == 1, let only = items.first {
+            if query.isEmpty {
+                let actions=ActionList(app:app,items:items)
+                actionList=actions
+                palette.replaceText("")
+                filterActions(actions,text:"")
+            } else if items.count == 1, let only = items.first {
                 review(only,verb:"Choose",note:"Confirm this control in \(app.name).")
             } else { phase = .choice }
         case .handoff(let message,let draft):

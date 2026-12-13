@@ -94,6 +94,8 @@ func XCTUnwrap<T>(_ value:T?,_ note:String="",file:StaticString = #fileID,line:U
             try await background.testPanelJobs()
             try await QueueTests().testQueue()
             let ui=ExecutorTests()
+            try await ui.testAppCommandDiscovery()
+            try await ui.testControlReadback()
             try ui.testSafety()
             try await ui.testBoundedMessage()
             try await ui.testAppActions()

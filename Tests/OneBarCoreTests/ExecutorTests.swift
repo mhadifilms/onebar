@@ -10,11 +10,13 @@ private final class TestTransport:UITransport {
     var index = 0
     var attempts = [String]()
     var stateOnSecondRead:UISnapshot?
+    var stateOnThirdRead:UISnapshot?
     private var reads = 0
     init(_ states:[UISnapshot]) {self.states = states}
     func read(menu:[String]) async throws -> UISnapshot {
         reads += 1
         if reads == 2, let stateOnSecondRead { states[index] = stateOnSecondRead }
+        if reads == 3, let stateOnThirdRead { states[index] = stateOnThirdRead }
         return states[index]
     }
     func perform(_ op:DesktopOperation,on state:UISnapshot) async throws {
@@ -52,6 +54,96 @@ private func executor(_ transport:TestTransport) -> Executor {
     return picker
 }
 final class ExecutorTests:XCTestCase {
+    func testAppCommandDiscovery() async throws {
+        for q in ["show me available actions in Writer","what can I do in Rocket Notebook?",
+                  "list commands in Finder","TextEdit controls","Safari actions","show buttons in Firefox"] {
+            guard case .ui(_, .inspect)=planned(q).first?.action else {XCTAssertTrue(false,q);continue}
+        }
+        var header=button("View")
+        header.role="AXMenuBarItem"
+        func menu(_ label:String,_ path:String="View") -> UIControl {
+            var n=button(label)
+            n.role="AXMenuItem";n.menu=path;n.rect = .zero
+            return n
+        }
+        var disabled=menu("Inspector")
+        disabled.enabled=false
+        var parent=menu("Transform")
+        parent.submenu=true
+        let top=snapshot([header])
+        let list=(1...10).map { menu("Tool \($0)") }
+        let full=snapshot([header,disabled,parent,menu("Publish"),menu("Print","Scripts"),
+                           menu("Tool 1","Edit"),menu("Tool 2")]+list)
+        let driver=TestTransport([top])
+        driver.stateOnSecondRead=full
+        guard case .choose(let entries,_) = try await executor(driver).run(.inspect) else {XCTAssertTrue(false);return}
+        XCTAssertEqual(entries.count,11)
+        XCTAssertEqual(entries.filter{$0.label=="Tool 1"}.count,2)
+        XCTAssertTrue(entries.allSatisfy { $0.label.hasPrefix("Tool ") && $0.origin==WindowIdentity(top) })
+        XCTAssertTrue(driver.attempts.isEmpty)
+        var other=full;other.label="Other document"
+        let changed=TestTransport([top]);changed.stateOnSecondRead=other
+        do { _=try await executor(changed).run(.inspect);XCTAssertTrue(false,"Mixed document and menu") }
+        catch {XCTAssertEqual(error as? OnebarError,DesktopProblem.stale)}
+        var browser=button("Page")
+        browser.role="AXWebArea";browser.pressed=false
+        let web=TestTransport([snapshot([browser,header,button("Side panel")])])
+        web.stateOnSecondRead=full
+        guard case .choose(let visible,_) = try await executor(web).run(.inspect) else {XCTAssertTrue(false);return}
+        XCTAssertEqual(visible.map(\.label),["Side panel"])
+        XCTAssertTrue(web.attempts.isEmpty)
+    }
+
+    func testControlReadback() async throws {
+        var before=button("Align Center")
+        before.role="AXCheckBox"
+        before.value=UIControl.controlValue(NSNumber(value:0),role:before.role)
+        var after=before
+        after.value=UIControl.controlValue(NSNumber(value:1),role:before.role)
+        XCTAssertEqual(before.checked,false)
+        XCTAssertEqual(after.checked,true)
+        XCTAssertEqual(UIControl.controlValue(NSNumber(value:99),role:"AXTextField"),"")
+        var mixed=after;mixed.value="2";XCTAssertNil(mixed.checked)
+        let works=TestTransport([snapshot([before]),snapshot([after])])
+        guard case .prepared(let note)=try await executor(works).pick(before) else {XCTAssertTrue(false);return}
+        XCTAssertTrue(note.contains("is on"))
+        XCTAssertEqual(works.attempts,["press:Align Center"])
+        let stale=TestTransport([snapshot([after])])
+        do { _=try await executor(stale).pick(before);XCTAssertTrue(false,"Toggled after state changed") }
+        catch {XCTAssertEqual(error as? OnebarError,DesktopProblem.stale)}
+        XCTAssertTrue(stale.attempts.isEmpty)
+        var replacement=after;replacement.id="other"
+        let unverified=TestTransport([snapshot([before]),snapshot([before,replacement])])
+        guard case .handoff=try await executor(unverified).pick(before) else {XCTAssertTrue(false);return}
+        XCTAssertEqual(unverified.attempts.count,1)
+        var tab=before;tab.role="AXRadioButton";tab.label="Video"
+        var selected=tab;selected.value="1"
+        let stable=TestTransport([snapshot([tab]),snapshot([selected])])
+        guard case .prepared(let selectedText)=try await executor(stable).pick(tab) else {XCTAssertTrue(false);return}
+        XCTAssertTrue(selectedText.hasPrefix("Selected Video"))
+        let momentary=TestTransport([snapshot([tab]),snapshot([selected])])
+        momentary.stateOnThirdRead=snapshot([tab])
+        guard case .prepared(let pressed)=try await executor(momentary).pick(tab) else {XCTAssertTrue(false);return}
+        XCTAssertTrue(pressed.hasPrefix("Pressed Video"))
+        XCTAssertEqual(momentary.attempts.count,1)
+        let controls=[button("Text Color"),before,button("Text Background")]
+        XCTAssertEqual(Grounding.rank("center text",from:controls,frame:snapshot(controls).frame).map(\.node.label),["Align Center"])
+        XCTAssertEqual(Grounding.rank("toggle align center",from:controls,frame:snapshot(controls).frame).map(\.node.label),["Align Center"])
+        for (verb,section) in [("Start","Stopwatch"),("Play","Timeline"),("Pause","Live Preview")] {
+            var pane=button(section)
+            pane.role="AXRadioButton";pane.value="1"
+            let options=[pane,button("View "+section),button(verb)]
+            let request=verb+" "+section
+            let ranked=Grounding.rank(request,from:options,frame:snapshot(options).frame)
+            XCTAssertEqual(ranked.first?.node.label,verb)
+            XCTAssertTrue(ranked.contains { $0.node.label==section })
+            XCTAssertEqual(Grounding.rank(request,from:options+[button(request)],frame:snapshot(options).frame).map(\.node.label),[request])
+            pane.value="0"
+            let neutral=Grounding.rank(request,from:[pane,button(verb)],frame:snapshot(options).frame)
+            XCTAssertTrue(neutral.allSatisfy { $0.score<78 })
+        }
+    }
+
     func testBoundedMessage() async throws {
         let outline = ConversationScope.none.children(role:"AXOutline",label:"Channels and direct messages",expanded:false)
         let contacts = outline.children(role:"AXRow",label:"Direct messages",expanded:true)

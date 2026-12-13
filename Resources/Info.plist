@@ -5,8 +5,8 @@
 <key>CFBundleIdentifier</key><string>com.mhadifilms.onebar</string>
 <key>CFBundleName</key><string>onebar</string>
 <key>CFBundleDisplayName</key><string>onebar</string>
-<key>CFBundleVersion</key><string>4</string>
-<key>CFBundleShortVersionString</key><string>0.2.0</string>
+<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>0.2.1</string>
 <key>CFBundleExecutable</key><string>onebar</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>onebar</string>

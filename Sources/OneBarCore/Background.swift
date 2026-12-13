@@ -476,6 +476,14 @@ extension UISnapshot {
 
 extension AppSearchFilter {
     func apply(to outcome:Execution) -> Execution {
+        let result=narrow(outcome)
+        // A failed read is never zero. Do not keep private excerpts in
+        // the queue when the request only needs the number of matches.
+        if countOnly,case .matches(let rows,let source)=result {return .count(rows.count,source)}
+        return result
+    }
+
+    private func narrow(_ outcome:Execution) -> Execution {
         guard case .matches(let rows,let status)=outcome,!rows.isEmpty,links || including != nil else {return outcome}
         let detector=links ? try? NSDataDetector(types:NSTextCheckingResult.CheckingType.link.rawValue) : nil
         var seen=Set<URL>(),filtered=[AppHit]()

@@ -86,9 +86,10 @@ import Foundation
             switch result {
             case .handoff(let message,_): row.stage = .attention;row.detail=message
             case .prepared(let message),.matches(_,let message),.files(_,let message): row.detail=message
+            case .count(let n,_): row.detail="\(n) accessible \(n == 1 ? "match" : "matches")"
             case .contactSheet(let sheet):row.detail=sheet.label
             case .directory(let choices): row.detail="Choose from \(choices.count) matches"
-            case .choose(let nodes,_): row.detail="\(nodes.count) controls · Review"
+            case .choose(let nodes,_): row.detail="\(nodes.count) \(nodes.count==1 ? "control" : "controls") · Review"
             case .opened: row.detail="Done"
             }
         }

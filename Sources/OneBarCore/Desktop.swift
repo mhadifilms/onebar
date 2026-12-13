@@ -111,6 +111,19 @@ struct UIControl: Identifiable, Equatable, Sendable {
     var linkedList:String?
     var shortcut:MenuEquivalent?
     var matchedKey=false
+    // Many AppKit checkboxes expose an NSNumber. Treat other numeric
+    // attributes (including mixed and momentary buttons) as unknown.
+    static func controlValue(_ attribute:Any,role:String) -> String {
+        if let text=attribute as? String {return text}
+        if ["AXCheckBox","AXSwitch","AXRadioButton"].contains(role),let value=attribute as? NSNumber {
+            return value.stringValue
+        }
+        return ""
+    }
+    var checked:Bool? {
+        guard role=="AXCheckBox" || role=="AXSwitch",value=="0" || value=="1" else {return nil}
+        return value=="1"
+    }
     var actionable: Bool { enabled && (editable || pressed || ["AXButton","AXLink","AXMenuItem","AXRadioButton","AXCheckBox","AXRow","AXCell","AXTab","AXPopUpButton","AXComboBox","AXMenuBarItem"].contains(role)) }
     var key: String { label.norm }
     var isBlank: Bool {
@@ -435,7 +448,7 @@ final class NativeAccessibility: UITransport {
               values[11] as? Bool != true else { return nil }
         let placeholder = values[5] as? String ?? ""
         let desc = values[3] as? String ?? ""
-        let val = values[4] as? String ?? ""
+        let val = UIControl.controlValue(values[4],role:role)
         let entry = ["AXTextField","AXTextArea","AXSearchField","AXComboBox"].contains(role)
         var text = (values[2] as? String ?? "").clean
         if text.isEmpty { text = desc.isEmpty ? placeholder : desc }
@@ -630,19 +643,19 @@ final class NativeAccessibility: UITransport {
             previousSearch=source
         case .type(let node,let text):
             guard node.editable,node.isBlank,!node.truncated else {throw DesktopProblem.occupied}
-            try write(text,to:node,in:state)
+            try await write(text,to:node,in:state)
         case .refineSearch(let node,let proof,let text):
             guard previous==proof,proof.canReplace(node,in:state),let field=handles[node.id],
                   (value(field,kAXFocusedAttribute) as? Bool)==true,
                   string(field,kAXValueAttribute)==proof.term else {throw DesktopProblem.occupied}
             if let focus=element(app,kAXFocusedUIElementAttribute),!CFEqual(focus,field) {throw DesktopProblem.stale}
-            try write(text,to:node,in:state)
+            try await write(text,to:node,in:state)
         case .completionLetter(let node,let letter):
             guard node.role=="AXComboBox",node.focused,letter.has(#"^[a-z]$"#),node.value.clean.has(#"^[a-z]{0,5}$"#) else {throw DesktopProblem.stale}
-            try write(node.value.clean+letter,to:node,in:state)
+            try await write(node.value.clean+letter,to:node,in:state)
         }
     }
-    private func write(_ text:String,to node:UIControl,in state:UISnapshot) throws {
+    private func write(_ text:String,to node:UIControl,in state:UISnapshot) async throws {
         guard Grounding.transferable(text),!Privacy.sensitive(text) else {throw DesktopProblem.occupied}
         let e=try target(node,in:state)
         var settable=DarwinBoolean(false)
@@ -655,6 +668,8 @@ final class NativeAccessibility: UITransport {
                   let list=linkedElement(e),let linked=node.linkedList,let ref=handles[linked],CFEqual(ref,list),
                   value(e,kAXValueAttribute) as? String == "", !Grounding.restricted(text) else {throw DesktopProblem.stale}
             liveFilter=(e,list,text)
+            try await setFilter(node,to:text,on:state)
+            return
         }
         try validate(state)
         latest=""
@@ -667,16 +682,41 @@ final class NativeAccessibility: UITransport {
     }
     func restoreFilter(_ field:UIControl,query:String,on state:UISnapshot) async throws {
         defer {liveFilter=nil}
-        try validate(state)
-        guard let written=liveFilter,written.query==query,let session,session.foreground != pid,
-              state.linkedFilter(value:query)==field else {throw DesktopProblem.stale}
-        let current=try target(field,in:state)
-        guard CFEqual(written.field,current),let list=linkedElement(current),CFEqual(list,written.list),
-              value(current,kAXValueAttribute) as? String == query else {throw DesktopProblem.stale}
-        try session.check()
-        latest=""
-        guard AXUIElementSetAttributeValue(current,kAXValueAttribute as CFString,"" as CFString) == .success
-        else {throw DesktopProblem.unverified}
+        guard liveFilter?.query==query,field.value==query else {throw DesktopProblem.stale}
+        try await setFilter(field,to:"",on:state)
+    }
+
+    // Some web controls acknowledge AXValue but drop the update. Only an
+    // unchanged, background, linked search filter permits a second attempt.
+    // A press, a draft, or an observed change is never retried here.
+    private func setFilter(_ field:UIControl,to text:String,on initial:UISnapshot) async throws {
+        guard let written=liveFilter,let session,session.foreground != pid,
+              (field.value=="" && text==written.query) || (field.value==written.query && text=="")
+        else {throw DesktopProblem.stale}
+        var state=initial
+        for attempt in 0...1 {
+            try validate(state)
+            guard WindowIdentity(initial).matches(state),state.frame==initial.frame,
+                  state.linkedFilter(value:field.value)==field else {throw DesktopProblem.stale}
+            let current=try target(field,in:state)
+            guard CFEqual(written.field,current),let list=linkedElement(current),CFEqual(list,written.list),
+                  value(current,kAXValueAttribute) as? String == field.value else {throw DesktopProblem.stale}
+            try session.check()
+            latest=""
+            guard AXUIElementSetAttributeValue(current,kAXValueAttribute as CFString,text as CFString) == .success
+            else {throw DesktopProblem.unverified}
+            var changed=false
+            for ms in [80,160] {
+                try await Task.sleep(nanoseconds:UInt64(ms)*1_000_000)
+                try session.check()
+                guard let observed=value(current,kAXValueAttribute) as? String else {throw DesktopProblem.stale}
+                if observed==text {changed=true}
+                else if observed != field.value || changed {throw DesktopProblem.stale}
+            }
+            if changed {return}
+            if attempt==0 {state=try await read(menu:[])}
+        }
+        throw DesktopProblem.unverified
     }
     func submit(_ action:Submission,on state:UISnapshot) async throws {
         try validate(state)

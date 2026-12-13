@@ -53,6 +53,7 @@ struct PanelState {
     var footer: String = ""
     var canGoBack = false
     var draftBar: DraftBar?
+    var actionFilter: String?
     var previewText: String?
     var resultApp:URL?
     var resultTerm:String?
@@ -460,9 +461,10 @@ private final class GlassTransition: NSAnimation {
     func update(_ input: PanelState) {
         let previous = last
         last = input
-        if previous.draftBar?.active != input.draftBar?.active {
-            field.placeholderString = input.draftBar?.placeholder ?? Self.placeholder
-            field.setAccessibilityLabel(input.draftBar?.placeholder ?? "onebar command")
+        if previous.draftBar?.active != input.draftBar?.active || previous.actionFilter != input.actionFilter {
+            let prompt=input.draftBar?.placeholder ?? input.actionFilter
+            field.placeholderString = prompt ?? Self.placeholder
+            field.setAccessibilityLabel(prompt ?? "onebar command")
         }
         let content = Metrics.content(input,width:width)
         layoutBar()

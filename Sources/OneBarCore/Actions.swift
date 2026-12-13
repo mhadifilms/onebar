@@ -240,14 +240,15 @@ enum AppCollection:String,Sendable,CaseIterable {
         let left=match.before.replacing(#"(?:^|\s)(?:in|on|inside|from)$"#)
         let request=(left+" "+match.after).clean
         guard !request.has(#"^(?:search|look up|find|filter)\b"#) else {return nil}
-        let term=request.replacing(#"^(?:show(?: me)?|check|list|read|pull up|what are|what(?:'s|s| is))\s+"#)
+        let term=request.replacing(#"^(?:show(?: me)?|check|list|read|pull up|what are|what(?:'s|s| is)|how many|count)\s+"#)
             .replacing(#"^(?:the |all |my )*"#).replacing(#"\?$"#)
         switch term.norm {
         case "happening","going on","new","the latest","latest","what did i miss","catch me up",
              "what happened today","happening today","new today","what happened":return .activity
         case "what tasks do i have","what s on my list","what do i have to do":return .tasks
-        case "what do i have due today","what tasks are due today","on my list today","what do i have today":return .today
-        case "what tasks are overdue","what s past due":return .overdue
+        case "what do i have due today","what tasks are due today","on my list today","what do i have today",
+             "tasks are due today","tasks do i have today","tasks do i have due today":return .today
+        case "what tasks are overdue","tasks are overdue","what s past due":return .overdue
         default:return named(term)
         }
     }
@@ -258,6 +259,13 @@ enum AppCollection:String,Sendable,CaseIterable {
 struct AppSearchFilter:Equatable,Sendable {
     var including:String?
     var links=false
+    var countOnly=false
+    var visibleOnly=false
+
+    static func wantsCount(_ match:AppMatch) -> Bool {
+        let left=match.before.replacing(#"(?:^|\s)(?:in|on|inside|within|from)$"#)
+        return (left+" "+match.after).clean.has(#"^(?:how many|count)\s+"#)
+    }
 
     func detail(_ topic:String) -> String {
         [topic,including.map{"Includes "+$0},links ? "Links" : nil].compactMap{$0}.joined(separator:" · ")
@@ -269,7 +277,7 @@ struct AppSearchFilter:Equatable,Sendable {
         let left=pre.replacing(#"(?:^|\s)(?:in|on|inside|within|from)$"#)
         let request=(left+" "+post).clean
         let lookup=#"^(?:search(?: through)?|find(?: me)?|look (?:up|for)|check|filter|show(?: me)?|pull up|get me)(?:\s+for)?\s+"#
-        guard !match.app.isBrowser,!request.isEmpty,AppCollection.parse(match)==nil,
+        guard !match.app.isBrowser,!request.isEmpty,AppCollection.parse(match)==nil,!Grammar.inspectRequest(match),
               !request.has(#"^(?:open|click|choose|run|press|select|activate|menu|use|send|msg|dm|ask|create|new|make|post|prompt|tell|write|add|put|schedule|google|search the web)\b"#),
               pre.isEmpty || targeted || left.has(#"^(?:search|look up|find|check|filter|show me|look for)$"#) else {return nil}
         var filter=Self()
@@ -277,7 +285,12 @@ struct AppSearchFilter:Equatable,Sendable {
         let explicit=request.has(lookup)
         let subject=#"(?:messages?|dms?|threads?|posts?|chats?|tasks?|todos?|to-dos?|tickets?|issues?|notes?|pages?|links?|urls?|conversations?|comments?|discussions?)"#
         let prefix=#"^(?:(?:where(?:'s| is| was)|what(?:'s| is| was)|do (?:i|we) have|are there|did (?:i|we) get)\s+)?(?:(?:that|the|a|an|my|last|latest|recent|all|those|any)\s+)*"#
-        if let m=term.captures(#"^what (?:(?:did|does|has) )?(.{1,60}?) (?:say|said|post|write|share|mention)(?: (?:about|on|regarding) (.+))?[?]?$"#) {
+        if !explicit,let m=term.captures(#"^(?:count|how many)\s+(?:visible\s+)?(matches|mentions|results|"#+subject+#")\s+(?:of|for|about|mentioning|containing|matching|that (?:mention|contain))\s+(.+)$"#) {
+            filter.links=m[1].has(#"^(?:links?|urls?)$"#)
+            filter.countOnly=true
+            filter.visibleOnly=term.has(#"^(?:count|how many)\s+visible\s+"#)
+            term=m[2]
+        } else if let m=term.captures(#"^what (?:(?:did|does|has) )?(.{1,60}?) (?:say|said|post|write|share|mention)(?: (?:about|on|regarding) (.+))?[?]?$"#) {
             filter.including=m[2].isEmpty ? nil : m[1]
             term=m[2].isEmpty ? m[1] : m[2]
         } else if let m=term.captures(prefix+"("+subject+#")\s+(?:from|by|in|with)\s+(.{1,60}?)(?:\s+(?:about|on|regarding|mentioning|containing|that mention)\s+(.+))?$"#) {
@@ -462,8 +475,15 @@ enum Grammar {
         return s
     }
 
+    static func inspectRequest(_ match:AppMatch) -> Bool {
+        let left=match.before.replacing(#"(?:^|\s)(?:in|on|inside|for|with|using)$"#)
+        let request=(left+" "+match.after).clean
+        return request.has(#"^(?:what can i do|(?:(?:list|show(?: me)?|browse|what are)\s+)?(?:all\s+)?(?:the\s+)?(?:available\s+)?(?:actions|controls|commands|menu items|buttons)(?: available)?)\??$"#)
+    }
+
     static func ui(_ text: String, match:AppMatch, hint:Route? = nil) -> UIRequest? {
         if let conversation = addressedRequest(match) { return conversation }
+        if inspectRequest(match) {return .inspect}
         let pre = match.before, post = match.after
         let left = pre.replacing(#"(?:^|\s)(?:on|in|with|using|via|to|inside|through|from|into|at)\s*$"#)
         let s = (left + " " + post).clean
@@ -604,6 +624,8 @@ struct Planner {
         var destination = mentions.first
         if let target = mentions.first(where:{ !$0.app.isBrowser && Grammar.addressedRequest($0) != nil }) {
             destination = target
+        } else if let target=mentions.first(where:Grammar.inspectRequest) {
+            destination=target
         } else if cleaned.has(Grammar.controlPrefix),
                   let target=mentions.first(where:{$0.after.isEmpty && $0.before.has(#"\b(?:in|on|inside|using)$"#)}) {
             destination=target
@@ -656,12 +678,28 @@ struct Planner {
                 }
             }
         }
+        if let match=destination,local.focus != .clipboard,local.focus != .emoji,Grammar.inspectRequest(match) {
+            return [Self.action(.inspect,app:match.app,score:165)]
+        }
         if let collection,let match=destination {
-            return [Self.action(.browse(collection),app:match.app,score:161)]
+            var row=Self.action(.browse(collection),app:match.app,score:161)
+            if AppSearchFilter.wantsCount(match) {
+                row.searchFilter=AppSearchFilter(countOnly:true)
+                row.row.title="Count \(collection.rawValue.lowercased()) in \(match.app.name)"
+                row.row.detail="Count the rows the app makes available"
+            }
+            return [row]
         }
         if let scopedQuery,let match=destination {
             var row=Self.action(.search(scopedQuery.term),app:match.app,score:160)
             row.searchFilter=scopedQuery.filter
+            if scopedQuery.filter.countOnly {
+                row.row.title="Count matches in \(match.app.name)"
+                if scopedQuery.filter.visibleOnly {
+                    row.row.title="Count visible matches in \(match.app.name)"
+                    row.row.verb="Read"
+                }
+            }
             row.row.detail=scopedQuery.filter.detail(scopedQuery.term)
             return [row]
         }

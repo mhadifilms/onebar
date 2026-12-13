@@ -92,13 +92,24 @@ enum Grounding {
         let words = term.words.filter { !["open","click","press","select","the","a","button","menu"].contains($0) }
         if term.isEmpty {
             var seen = Set<String>()
-            return Array(nodes.filter { seen.insert($0.key).inserted }.prefix(maximum)).map { RankedControl(node:$0,score:20,model:0) }
+            return Array(nodes.filter { seen.insert($0.menu+"|"+$0.key).inserted }.prefix(maximum)).map { RankedControl(node:$0,score:20,model:0) }
         }
         var pool = [(Int,UIControl,Int)]()
+        // A request can refer to an action in the already selected tab.
+        // Prefer the verb to the tab name, but keep both in the review list.
+        let verb = words.first ?? ""
+        let selectedContext = words.count > 1 && ["start","play","pause"].contains(verb) &&
+            nodes.contains { $0.enabled && $0.role=="AXRadioButton" && $0.value=="1" &&
+                             $0.key==words.dropFirst().joined(separator:" ") }
         let alternatives:[String:[String]] = [
             "play on repeat":["loop","loop playback","repeat"], "repeat playback":["loop","loop playback"],
             "preferences":["settings"], "settings":["preferences"], "full screen":["enter full screen"],
-            "fit to screen":["zoom to fit","fit in window","fit to window"]
+            "fit to screen":["zoom to fit","fit in window","fit to window"],
+            "center text":["align center","center align"],
+            "center the text":["align center","center align"],
+            "align text left":["align left","left align"],"align text right":["align right","right align"],
+            "rotate photo":["rotate"],"rotate image":["rotate"],
+            "zoom to fit":["fit to window","fit to screen","fit in window"]
         ]
         for (i,node) in nodes.enumerated() where node.enabled {
             let key = node.key
@@ -108,8 +119,10 @@ enum Grounding {
                 (" "+node.menu.norm+" "+key).hasSuffix(" "+term) { score = 120 }
             else if key == term { score = 115 }
             else if key.hasPrefix(term) { score = 90 }
-            else if alternatives[term]?.contains(key)==true {score=85}
+            else if node.checked != nil && term=="toggle "+key {score=114}
+            else if alternatives[term]?.contains(key)==true {score=114}
             else if key.contains(term) { score = 75 }
+            else if selectedContext && key==verb && node.role=="AXButton" {score=78}
             else if !words.isEmpty {
                 let hits = words.filter { key.contains($0) }.count
                 score = hits*60/words.count
@@ -125,7 +138,8 @@ enum Grounding {
         }
         // Exact controls never need inference. Preserve ties for the user,
         // including equal leaf names under different menu paths.
-        let exact=pool.filter{$0.2>=115}
+        let threshold=pool.contains(where:{$0.2>=115}) ? 115 : 114
+        let exact=pool.filter{$0.2 >= threshold}
         if !exact.isEmpty {
             return exact.sorted{$0.2>$1.2}.prefix(maximum).map{RankedControl(node:$0.1,score:$0.2,model:0)}
         }
@@ -180,6 +194,7 @@ enum Execution {
     case choose([UIControl],String)
     case directory([DirectoryChoice])
     case matches([AppHit],String)
+    case count(Int,String)
     case files([FileHit],String)
     case contactSheet(ContactSheet)
 }
@@ -256,8 +271,21 @@ final class Executor {
         return allowSole && plausible.count == 1 ? plausible[0] : nil
     }
 
-    func run(_ request:UIRequest,confirmedTask:Bool = false) async throws -> Execution {
+    func run(_ request:UIRequest,confirmedTask:Bool = false,visibleOnly:Bool = false) async throws -> Execution {
+        if visibleOnly {
+            guard case .search(let term)=request,Grounding.transferable(term),!Privacy.sensitive(term) else {throw DesktopProblem.unavailable}
+            let window=try await observe(attempts:1)
+            let rows=AppHit.visible(term,in:window,resultsOnly:false)
+            guard !rows.isEmpty else {return .handoff("No readable matches in \(app.name)’s current window.",nil)}
+            return .matches(rows,"\(app.name) · Current window only")
+        }
         let first = try await observe(attempts:7) { s in
+            // A real document window can have only a menu bar. Don't wait
+            // for a toolbar to appear before looking in the app's menus.
+            switch request {
+            case .inspect,.choose: return s.controls.contains { $0.actionable || $0.role=="AXMenuBarItem" }
+            default: break
+            }
             if case .search = request {return !s.controls.isEmpty}
             if case .browse = request {return !s.controls.isEmpty}
             return s.controls.contains { $0.actionable && $0.role != "AXMenuBarItem" }
@@ -267,10 +295,12 @@ final class Executor {
         case .inspect,.choose:
             let query:String
             if case .choose(let name) = request { query = name } else { query = "" }
+            let backgroundWeb = !driver.canUseSearchMenu && first.controls.contains { $0.role=="AXWebArea" }
             if let key=MenuEquivalent(query) {
+                guard !backgroundWeb else {return .handoff("This shortcut can bring \(app.name) forward. Try a visible control.",nil)}
                 let menus=try await driver.read(menu:["*"])
                 try bind(menus)
-                guard WindowIdentity(first).matches(menus),var leaf=menus.menuItem(key) else {
+                guard WindowIdentity(first).matches(menus),first.frame==menus.frame,var leaf=menus.menuItem(key) else {
                     return .handoff("No single available menu command for \(key.display) in \(app.name).",nil)
                 }
                 leaf.origin=WindowIdentity(menus)
@@ -280,14 +310,26 @@ final class Executor {
             guard !MenuEquivalent.looksLike(query) else {return .handoff("Use a named menu action or a Command shortcut.",nil)}
             guard !Grounding.restricted(query) else {return .handoff("Review this action directly in the app.",nil)}
             var choices = first.controls.filter{ first.containsVisible($0) && Grounding.canOffer($0) }
-            var ranks = Grounding.rank(query,from:choices,frame:first.frame)
+            // Empty queries are filtered in the panel. Keep the entire
+            // bounded accessibility snapshot, including later submenus.
+            let limit=query.isEmpty ? Int.max : 12
+            var ranks = Grounding.rank(query,from:choices,frame:first.frame,maximum:limit)
             // Enumerate existing AX menu descendants without displaying a menu.
-            if !query.isEmpty, (ranks.first?.score ?? 0)<110,
+            if !backgroundWeb, (ranks.first?.score ?? 0)<110,
                let menus=try? await driver.read(menu:["*"]) {
                 try bind(menus)
-                let leaves=menus.controls.filter { $0.role == "AXMenuItem" && !$0.menu.isEmpty && $0.pressed && Grounding.canOffer($0) }
-                choices += leaves
-                ranks=Grounding.rank(query,from:choices,frame:first.frame)
+                guard WindowIdentity(first).matches(menus),first.frame==menus.frame else {throw DesktopProblem.stale}
+                let leaves=menus.controls.filter { $0.role == "AXMenuItem" && !$0.menu.isEmpty && Grounding.canOffer($0) }
+                // Give frequently used document controls priority over
+                // general app and window commands when browsing.
+                if query.isEmpty {
+                    let priority=Set(["View","Tools","Playback","Edit","Insert","Arrange","Image","Layer",
+                                      "Video","Audio","Controls","Modify","Clip","Sequence","Timeline"])
+                    let groups=Dictionary(grouping:leaves) { priority.contains($0.menu.components(separatedBy:" › ")[0]) }
+                    choices += groups[true] ?? []
+                    choices += groups[false] ?? []
+                } else {choices += leaves}
+                ranks=Grounding.rank(query,from:choices,frame:first.frame,maximum:limit)
             }
             var seen=Set<String>()
             let options=ranks.filter { (query.isEmpty || $0.score>24) && seen.insert($0.node.menu+"|"+$0.node.key).inserted }.map { row in
@@ -327,6 +369,31 @@ final class Executor {
         let (state,intended)=try await verifiedControl(choice)
         try await driver.perform(.click(intended),on:state)
         try await check()
+        let maybeSelection=intended.role=="AXRadioButton" && intended.value=="0"
+        if intended.checked != nil || maybeSelection {
+            // Read only. Never retry the press if the UI is slow or replaced.
+            var previous:String?
+            for delay in [100,240,180] {
+                try await Task.sleep(nanoseconds:UInt64(delay)*1_000_000)
+                let fresh=try await observe(attempts:1)
+                guard WindowIdentity(state).matches(fresh),fresh.frame==state.frame else {throw DesktopProblem.stale}
+                let matches=fresh.controls.filter { $0.id==intended.id && $0.role==intended.role &&
+                    $0.label==intended.label && $0.rect==intended.rect && fresh.containsVisible($0) }
+                guard matches.count==1,let observed=matches.first else {previous=nil;continue}
+                defer {previous=observed.value}
+                guard previous==observed.value else {continue}
+                if maybeSelection,observed.value=="1" {
+                    return .prepared("Selected \(intended.label.pretty) in \(app.name)")
+                }
+                if let before=intended.checked,let after=observed.checked,after != before {
+                    return .prepared("\(intended.label.pretty) is \(after ? "on" : "off") in \(app.name)")
+                }
+            }
+            // Some toolbars expose a momentary button as a radio button.
+            // An accepted press alone doesn't prove a persistent selection.
+            if maybeSelection {return .prepared("Pressed \(intended.label) in \(app.name)")}
+            return .handoff("Pressed \(intended.label) once. Couldn’t verify the change in \(app.name).",nil)
+        }
         return .prepared("Pressed \(intended.label) in \(app.name)")
     }
 

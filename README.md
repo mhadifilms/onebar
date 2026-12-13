@@ -1,16 +1,16 @@
 # onebar
 
-Press **⌘Space** and type `search Slack for rough cut`. Keep working while onebar searches the running app. Read the matching messages in the bar, work out `4:5 at 1080 wide` or review a new task for Todoist.
+Press **⌘Space** and type `Keynote actions`. Filter the list by typing `animate`, review the control and press **Return** to choose it. If you already know the command, try `center text in TextEdit` or `rotate photo in Preview`.
 
-[Download for Apple silicon](https://github.com/mhadifilms/onebar/releases/download/v0.2.0/onebar-0.2.0-macos-arm64.zip) · [Watch the demo](https://github.com/mhadifilms/onebar/releases/download/v0.2.0/onebar-0.2.0-demo.mp4) · [Build from source](#build-from-source)
+[Download for Apple silicon](https://github.com/mhadifilms/onebar/releases/download/v0.2.1/onebar-0.2.1-macos-arm64.zip) · [Watch the demo](https://github.com/mhadifilms/onebar/releases/download/v0.2.1/onebar-0.2.1-demo.mp4) · [Build from source](#build-from-source)
 
-[![onebar showing three sample search results for a rough cut, with the selected message expanded](docs/onebar.png)](https://github.com/mhadifilms/onebar/releases/download/v0.2.0/onebar-0.2.0-demo.mp4)
+[![onebar showing a command for a running Mac app](docs/onebar.png)](https://github.com/mhadifilms/onebar/releases/download/v0.2.1/onebar-0.2.1-demo.mp4)
 
 ## Install
 
-onebar 0.2.0 is a prototype for **macOS 26 or later on Apple silicon**. It includes the local models. You can start without an account or API key.
+onebar 0.2.1 is a prototype for **macOS 26 or later on Apple silicon**. It includes the local models. You can start without an account or API key.
 
-**This download is signed with Developer ID and has not been notarized by Apple.** macOS may block the first launch. You can [build it locally](#build-from-source) or check the [release checksum](https://github.com/mhadifilms/onebar/releases/download/v0.2.0/onebar-0.2.0-macos-arm64.zip.sha256) and follow [Apple’s guidance for opening downloaded apps](https://support.apple.com/en-us/102445). Only open an app you trust.
+The download is signed with Developer ID and notarized by Apple. You can [check the SHA-256 checksum](https://github.com/mhadifilms/onebar/releases/download/v0.2.1/onebar-0.2.1-macos-arm64.zip.sha256) before you unzip it.
 
 1. Unzip the download, move **onebar.app** to Applications and open it.
 2. Click the magnifying glass in the menu bar to see your shortcut. If Spotlight or another launcher owns **⌘Space**, onebar tries **⌃⌥⌘Space**, then **⌃⇧Space**. Free up the shortcut in the other app or in **System Settings → Keyboard → Keyboard Shortcuts → Spotlight**, then choose **Retry ⌘Space** in onebar.
@@ -35,7 +35,12 @@ onebar 0.2.0 is a prototype for **macOS 26 or later on Apple silicon**. It inclu
 | `how long to upload 80 GB at 50 Mbps?` | Estimate 3 hr 33 min 20 sec at a constant rate, before network overhead. |
 | `3pm PT tomorrow in London` | See the local time and date in London. |
 | `we split a $95 meal six ways with 18% tip` | See the cost per person, $18.68. |
-| `Clock stopwatch`, then `Clock start` | Confirm each control in turn to start the stopwatch in Clock. |
+| `what can I do in Keynote?` | Browse controls and menu items that are available in the current window. Type to filter them. |
+| `center text in TextEdit` | Find Align Center in the formatting toolbar of a rich text document. |
+| `show video in HandBrake` | Review the Video tab for the open clip. |
+| `count visible mentions of demo in Slack` | Count distinct matching rows in the current window without using the app’s search box. |
+| `count matches for project in Todoist` | Search for the topic and show just the number of returned matches. |
+| `start stopwatch in Clock` | With the Stopwatch tab selected, review Start and press Return to start it. |
 | `search Slack for rough cut` | Run the search in Slack and read matching messages in onebar. |
 | `find links about the cut in Slack` | Filter the returned messages for web links. Press Return to copy one. |
 | `show me today's tasks in Todoist` | Read the Today list if the running app exposes it. |
@@ -53,11 +58,17 @@ Use **⇧←** or **⇧→** to extend a selection. Hold **⌥** with those keys
 
 Math, unit conversions, time zones and common word problems work offline. For some questions with two quantities, Jev can suggest which calculation to use. onebar shows the formula and calculates the answer on your Mac.
 
-The demo records the native onebar panel. For privacy, the Slack and Todoist examples use sample data in an isolated Mac test app. onebar uses macOS Accessibility to search it and create the reviewed task. The calculations run locally.
+## Control a running app
+
+Type an app name followed by `actions`. onebar reads the controls and menus macOS makes available. Type a few letters to narrow the list, use **↑↓** to select an action and press **Return** to review it. **Esc** goes back to the filtered list. Confirming checks the window and control again before onebar presses it. A result that says **Pressed** means macOS accepted the press. For switches and tabs that report a stable new state, onebar shows that state.
+
+The [demo](https://github.com/mhadifilms/onebar/releases/download/v0.2.1/onebar-0.2.1-demo.mp4) shows the native panel and real Mac apps. The recording uses sample documents in Preview, TextEdit, Numbers, Keynote and HandBrake. Slack and Todoist show counts so private messages and task names stay off screen. It ends with the stopwatch running in Clock.
 
 ## Search a running app
 
 Type `find messages about the edit in Slack` and press **Return**. onebar looks for a search field in the running app, submits the topic and reads back the rows it can verify. Use **↑↓** to read each result in full or **Return** to copy it. You can keep typing while it works and come back to the results with **⌘J**.
+
+Ask for a count to keep excerpts out of the bar and the job history. Counts cover distinct readable rows returned to onebar, up to 48 per search. They can be smaller than the total in the app. `count visible mentions of demo in Slack` only reads the current window. A missing window or unreadable list never counts as zero.
 
 The app can remember the search and stay on its results screen. onebar only sees rows the app makes available to macOS. **Quick search** shows matches from suggestions, such as tasks and projects in Todoist. onebar skips commands in that list. **Current window only** means onebar found matching text but couldn’t verify a full search. A name in a request narrows the results to rows that include that name. A mention alone doesn’t establish who wrote a message.
 
