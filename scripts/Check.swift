@@ -8,7 +8,6 @@ import ApplicationServices
         _ = NSApplication.shared
         let args = Array(CommandLine.arguments.dropFirst())
         guard let mode = args.first else { return }
-        if mode == "inspect" { UserDefaults.standard.register(defaults:["allowHelper":true]) }
         let catalog = Catalog.read()
         print("catalog",catalog.apps.count,"browser",catalog.defaultBrowser?.name ?? "-",catalog.browsers.map(\.name),"ax",AXIsProcessTrusted(), "paste", NSPasteboard.general.accessBehavior.rawValue)
         let planner = Planner(catalog:catalog)
@@ -46,10 +45,7 @@ import ApplicationServices
                 let terms = text.components(separatedBy:"|")
                 guard let app = catalog.exact(terms[0]), let pid = Desktop.currentPID(app) else {print("No target",terms[0]); continue}
                 do {
-                    let target: UITransport
-                    if mode == "native" { target = NativeAccessibility(pid:pid) }
-                    else if let adapter = try await HelperBridge.attach(app:app,pid:pid,allowStart:false) {target = adapter}
-                    else { print("No helper"); continue }
+                    let target = try await Desktop.transport(app,pid:pid)
                     let t = Date()
                     let view = try await target.read(menu:[])
                     let safe = view.controls.filter { $0.actionable && ($0.editable || $0.label.has(terms.count > 1 ? terms[1] : #"^(new chat|new message|menu|add task|search|search in app|new tab|file|compose|clipboard history|find|new window|view)$"#)) }

@@ -43,12 +43,19 @@ struct Meeting: Equatable {
 
     static let dayPattern = #"\b(today|tonight|tomor+ow|tmr+w?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|20\d\d-\d\d-\d\d)\b"#
 
-    static func parse(_ raw: String, now: Date = Date(), local: TimeZone = .current) -> Meeting? {
-        let s = raw.replacingOccurrences(of:"’", with:"'")
+    // Clock answers and meeting creation share the same regional abbreviations.
+    // In a time conversion the entire source or destination must match.
+    static func regionalZone(_ text:String, exact:Bool) -> TimeZone? {
         let zones = [("p[ds]?t|pacific", "America/Los_Angeles"),("e[ds]?t|eastern","America/New_York"),
                      ("c[ds]?t|central","America/Chicago"),("m[ds]?t|mountain","America/Denver"),
                      ("utc|gmt", "UTC"), ("ist","Asia/Kolkata")]
-        let zone = zones.first { s.has("\\b(" + $0.0 + ")\\b") }.flatMap { TimeZone(identifier:$0.1) } ?? local
+        return zones.first { text.has((exact ? "^(" : "\\b(") + $0.0 + (exact ? ")$" : ")\\b")) }
+            .flatMap { TimeZone(identifier:$0.1) }
+    }
+
+    static func parse(_ raw: String, now: Date = Date(), local: TimeZone = .current) -> Meeting? {
+        let s = raw.replacingOccurrences(of:"’", with:"'")
+        let zone = regionalZone(s,exact:false) ?? local
         var cal = Calendar(identifier:.gregorian)
         cal.timeZone = zone
         guard let dateParts = s.captures(dayPattern) else { return nil }

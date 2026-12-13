@@ -5,6 +5,9 @@ out/
 .worktrees/
 .env
 .env.*
+.config/typesafe/env
+*.env
+*.key
 *.p8
 *.p12
 *.keychain-db

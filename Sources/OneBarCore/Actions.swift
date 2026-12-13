@@ -5,8 +5,8 @@ enum UIRequest: Equatable {
     case message(person: String, body: String)
     case add(kind: String, text: String)
     case search(String)
+    case browse(AppCollection)
     case choose(String)
-    case history(String)
     case inspect
 
     var route: Route {
@@ -14,7 +14,6 @@ enum UIRequest: Equatable {
         case .ask: return .question
         case .message: return .message
         case .add: return .task
-        case .history: return .clipboard
         default: return .control
         }
     }
@@ -30,8 +29,10 @@ enum UIRequest: Equatable {
 enum Command {
     case open(DesktopApp), ui(DesktopApp,UIRequest), web(WebDestination)
     case event(Meeting), clip(UUID), file(URL,protected:Bool), emoji(String)
-    case complete(String), info(String), askJev, preferences, historyPermission, copy(String), scanImages, searchFolder
+    case complete(String), info(String), askJev, preferences, historyPermission, copy(String), scanContents, searchFolder
     case live(DesktopApp,UIControl)
+    case job(UUID)
+    case sheet(SheetRequest),saveSheet(ContactSheet)
     case chooseApp(String,String), useCurrentCopy
 
     var route: Route {
@@ -43,7 +44,7 @@ enum Command {
         case .web: return .web
         case .event: return .event
         case .clip, .historyPermission: return .clipboard
-        case .file,.scanImages,.searchFolder: return .file
+        case .file,.scanContents,.searchFolder,.sheet,.saveSheet: return .file
         case .emoji: return .emoji
         default: return .none
         }
@@ -56,11 +57,24 @@ struct Suggestion {
     var score: Int
     var completion: String?
     var matchedConversation = false
+    var contentSource:ContentReader.Source?
+    var previewTime:Double?
     var directory: DirectoryAction?
+    var searchFilter:AppSearchFilter?
+    var resultText:String?
     var included: SelectionContent?
     var referenceTemplate:String?
     var isExactApp: Bool {
         if case .open = action { return score >= 170 }
+        return false
+    }
+    var isAppSearch:Bool {
+        if case .ui(_, .search) = action {return true}
+        if case .ui(_, .browse) = action {return true}
+        return false
+    }
+    var usesKeyEquivalent:Bool {
+        if case .ui(_, .choose(let name))=action {return MenuEquivalent.looksLike(name)}
         return false
     }
     init(_ action:Command, _ score:Int, _ id:String, _ title:String, _ detail:String = "", icon:String = "arrow.up.right", app:URL? = nil, verb:String = "Open", completion:String? = nil) {
@@ -180,6 +194,9 @@ struct WebDestination: Equatable {
     var search: String?
     var follow: String?
     var officialHost: String?
+    // A plain search, including a low-ranked web fallback, is never an
+    // instruction to switch apps or disclose the query to a search provider.
+    var needsBrowserReview:Bool {search != nil && browser == nil && follow == nil}
     var display: String {
         if let follow { return "Find " + follow }
         if let search { return "Search " + (url.host == "x.com" ? "X" : url.host == "www.youtube.com" ? "YouTube" : "the web") + " for “\(search)”" }
@@ -194,6 +211,98 @@ struct AppMatch {
     let length: Int
 }
 
+enum AppCollection:String,Sendable,CaseIterable {
+    case tasks="My Tasks",today="Today",upcoming="Upcoming",overdue="Overdue"
+    case inbox="Inbox",activity="Activity",threads="Threads",unread="Unread",mentions="Mentions",messages="Messages"
+
+    // Viewing a messaging tab may clear badges. Only task views may
+    // navigate, and only after independently recognizing a task interface.
+    var taskView:Bool { [.tasks,.today,.upcoming,.overdue].contains(self) }
+    static func named(_ title:String) -> Self? {
+        switch title.replacing(#"\s*(?:\(\d+\)|\[\d+\])$"#).norm {
+        case "tasks","my tasks","task list","todos","to dos","my todos","my to dos":return .tasks
+        case "today","today s tasks","tasks today","tasks due today","today s to dos","todays tasks","due today":return .today
+        case "upcoming","upcoming tasks","next tasks":return .upcoming
+        case "overdue","overdue tasks","past due","past due tasks":return .overdue
+        case "inbox","my inbox":return .inbox
+        case "activity","recent activity","all activity":return .activity
+        case "threads","my threads","recent threads":return .threads
+        case "unread","unreads","all unreads","unread messages","unread items":return .unread
+        case "mentions","my mentions","recent mentions":return .mentions
+        case "messages","recent messages","my messages","latest messages","message list","last message","latest message":return .messages
+        default:return nil
+        }
+    }
+    static func parse(_ match:AppMatch) -> Self? {
+        guard !match.app.isBrowser,!match.before.has(#"^(?:search|look up|find|filter)\b"#),
+              match.before.isEmpty || match.before.has(#"^(?:show(?: me)?|check|list|read)$"#) ||
+              match.before.has(#"\b(?:on|in|inside|from)$"#) else {return nil}
+        let left=match.before.replacing(#"(?:^|\s)(?:in|on|inside|from)$"#)
+        let request=(left+" "+match.after).clean
+        guard !request.has(#"^(?:search|look up|find|filter)\b"#) else {return nil}
+        let term=request.replacing(#"^(?:show(?: me)?|check|list|read|pull up|what are|what(?:'s|s| is))\s+"#)
+            .replacing(#"^(?:the |all |my )*"#).replacing(#"\?$"#)
+        switch term.norm {
+        case "happening","going on","new","the latest","latest","what did i miss","catch me up",
+             "what happened today","happening today","new today","what happened":return .activity
+        case "what tasks do i have","what s on my list","what do i have to do":return .tasks
+        case "what do i have due today","what tasks are due today","on my list today","what do i have today":return .today
+        case "what tasks are overdue","what s past due":return .overdue
+        default:return named(term)
+        }
+    }
+}
+
+/// The app receives just the requested topic. Narrow the returned rows here,
+/// without assuming any app's syntax for people, channels, or shared links.
+struct AppSearchFilter:Equatable,Sendable {
+    var including:String?
+    var links=false
+
+    func detail(_ topic:String) -> String {
+        [topic,including.map{"Includes "+$0},links ? "Links" : nil].compactMap{$0}.joined(separator:" · ")
+    }
+
+    static func parse(_ match:AppMatch) -> (term:String,filter:Self)? {
+        let pre=match.before,post=match.after
+        let targeted=pre.has(#"(?:^|\s)(?:in|on|inside|within|from)$"#)
+        let left=pre.replacing(#"(?:^|\s)(?:in|on|inside|within|from)$"#)
+        let request=(left+" "+post).clean
+        let lookup=#"^(?:search(?: through)?|find(?: me)?|look (?:up|for)|check|filter|show(?: me)?|pull up|get me)(?:\s+for)?\s+"#
+        guard !match.app.isBrowser,!request.isEmpty,AppCollection.parse(match)==nil,
+              !request.has(#"^(?:open|click|choose|run|press|select|activate|menu|use|send|msg|dm|ask|create|new|make|post|prompt|tell|write|add|put|schedule|google|search the web)\b"#),
+              pre.isEmpty || targeted || left.has(#"^(?:search|look up|find|check|filter|show me|look for)$"#) else {return nil}
+        var filter=Self()
+        var term=request.replacing(lookup)
+        let explicit=request.has(lookup)
+        let subject=#"(?:messages?|dms?|threads?|posts?|chats?|tasks?|todos?|to-dos?|tickets?|issues?|notes?|pages?|links?|urls?|conversations?|comments?|discussions?)"#
+        let prefix=#"^(?:(?:where(?:'s| is| was)|what(?:'s| is| was)|do (?:i|we) have|are there|did (?:i|we) get)\s+)?(?:(?:that|the|a|an|my|last|latest|recent|all|those|any)\s+)*"#
+        if let m=term.captures(#"^what (?:(?:did|does|has) )?(.{1,60}?) (?:say|said|post|write|share|mention)(?: (?:about|on|regarding) (.+))?[?]?$"#) {
+            filter.including=m[2].isEmpty ? nil : m[1]
+            term=m[2].isEmpty ? m[1] : m[2]
+        } else if let m=term.captures(prefix+"("+subject+#")\s+(?:from|by|in|with)\s+(.{1,60}?)(?:\s+(?:about|on|regarding|mentioning|containing|that mention)\s+(.+))?$"#) {
+            filter.links=m[1].has(#"^(?:links?|urls?)$"#)
+            filter.including=m[3].isEmpty ? nil : m[2]
+            term=m[3].isEmpty ? m[2] : m[3]
+        } else if let m=term.captures(prefix+"("+subject+#")\s+(?:about|on|regarding|mentioning|containing|matching|called|named|that (?:say|mention|contain)|for)\s+(.+)$"#) {
+            filter.links=m[1].has(#"^(?:links?|urls?)$"#)
+            term=m[2]
+        } else if let m=term.captures(#"^(?:what(?:'s|s| is) (?:happening|going on|the latest|new|changed)|who (?:mentioned|discussed)|where did (?:we|i) (?:discuss|mention|talk about)|anything new)(?: with| about| on)?\s+(.+)$"#) {
+            term=m[1]
+        } else if explicit {
+            if request.has(#"^show\s+"#),!request.has(#"^show me\b"#) {return nil}
+            guard !term.has(#"^(?:for|in|on|within|about)$"#) else {return nil}
+            guard !term.norm.isEmpty,Grounding.transferable(term),term.utf8.count<=500,!Privacy.sensitive(request) else {return nil}
+            return (term,filter)
+        } else if !(pre.isEmpty && post.has(#"^(?:about|for)\s+"#)) {return nil}
+        let stripped=term.replacing(#"^(?:about|for)\s+"#)
+        term=stripped.replacing(#"^the\s+"#).replacing(#"\?$"#)
+        guard !term.norm.isEmpty,Grounding.transferable(term),term.utf8.count<=500,
+              !Privacy.sensitive(request) else {return nil}
+        return (term,filter)
+    }
+}
+
 extension Catalog {
     /// Token indices preserve the original punctuation and case in arguments.
     func mentioned(in raw: String, subset: [DesktopApp]? = nil) -> [AppMatch] {
@@ -205,7 +314,20 @@ extension Catalog {
         let candidates = Set(words.flatMap { $0.split(separator:" ").map(String.init) })
         var matches = [AppMatch]()
         for app in names {
-            for name in app.names where name.count >= 2 && candidates.contains(String(name.prefix { $0 != " " })) {
+            var aliases=app.names
+            // Abbreviated product names are command aliases only. Never use
+            // a generic tail word to infer the destination of a draft.
+            let byDestination=words.count>2 && ["in","on","inside","using","with"].contains(words[words.count-2]) &&
+                (raw.has(Grammar.controlPrefix) || MenuEquivalent.looksLike(raw.replacing(#"\s+(?:in|on)\s+\S+$"#)))
+            let tail=byDestination ? (words.last ?? "") : words[0]
+            if words.count>1,tail.utf8.count>=6,app.key.hasSuffix(" "+tail),app.key.words.count==2,
+               !app.key.has(#"^(?:uninstall|install|remove|update|repair)\b"#),
+               !["editor","studio","browser","service","system","access","settings","manager","player","helper","assistant","photos","calendar","control","utility","preview","terminal"].contains(tail),
+               !names.contains(where:{$0.key != app.key && ($0.names.contains(tail) || $0.key.hasSuffix(" "+tail)) &&
+                 !$0.key.has(#"^(?:uninstall|install|remove|update|repair)\b"#)}) {
+                aliases.append(tail)
+            }
+            for name in aliases where name.count >= 2 && candidates.contains(String(name.prefix { $0 != " " })) {
                 let parts = name.split(separator:" ").map(String.init)
                 guard !parts.isEmpty, parts.count <= tokens.count else { continue }
                 if let pos = words.indices.first(where:{ words[$0] == parts[0] && words[$0...].starts(with:parts) }) {
@@ -217,6 +339,9 @@ extension Catalog {
             }
         }
         return matches.sorted { a,b in
+            if a.before==b.before,a.after==b.after,runningPaths.contains(a.app.url.path) != runningPaths.contains(b.app.url.path) {
+                return runningPaths.contains(a.app.url.path)
+            }
             if a.before.count == b.before.count { return a.length > b.length }
             return a.before.count < b.before.count
         }
@@ -224,6 +349,7 @@ extension Catalog {
 }
 
 enum Grammar {
+    static let controlPrefix = #"^(?:apply|toggle|enable|disable|group|duplicate|split|flatten|align|adjust|bring|fit|arrange|center|zoom|snap|switch|controls?|preferences|settings|actions?|menu|mark|add|new|play|pause|stop|render|record|start|repeat|create|undo|redo|edit|trim|insert|cut|copy|paste|shade|set|show|select|mute|unmute|hide|rotate|scale|crop|transform|expand|collapse|flip|go to|click|choose|press|activate|step|move|jump|rewind|save|delete|export|import|open|run)\b"#
     static let selectionFirst = #"^(?:send|share|message|msg|dm|post|text)\s+"# + SelectionReference.phrase + #"(?:\s|[?.!]|$)"#
     // The selected object can appear before or after the recipient. Resolve
     // that boundary before splitting a generic “send …” at the first word.
@@ -341,6 +467,8 @@ enum Grammar {
         let pre = match.before, post = match.after
         let left = pre.replacing(#"(?:^|\s)(?:on|in|with|using|via|to|inside|through|from|into|at)\s*$"#)
         let s = (left + " " + post).clean
+        let shortcut=s.replacing(#"^press\s+"#)
+        if MenuEquivalent.looksLike(shortcut) {return .choose(shortcut)}
         if s.has(selectionFirst) {
             // An incomplete or ambiguous recipient must not become “This”.
             return nil
@@ -373,13 +501,19 @@ enum Grammar {
                 kind = m[1].folded; t = m[2]
             } else if let m = t.captures("^(.+)\\s+as (?:a |an )?("+types+")$") { kind = m[2].folded; t = m[1] }
             else if let m = t.captures("^(.+)\\s+("+types+")$") { kind = m[2].folded; t = m[1] }
+            else if !s.has(#"^(?:task|remind me to)\b"#),!pre.has(#"\b(?:to|into)$"#),hint != .task {
+                return .choose(s)
+            }
+            if ["todo","to-do"].contains(kind) {kind="task"}
             if !t.isEmpty { return .add(kind:kind,text:t.replacing(#"^["“]|["”]$"#)) }
         }
         if s.has(#"^(search|look up|find|check|look for|filter|show me)\b"#) {
             let term = s.replacing(#"^(?:search|look up|find|check|look for|filter|show me)(?:\s+for)?\s*"#)
             return term.isEmpty ? .inspect : .search(term)
         }
-        if s.has(#"^(?:click|choose|run|press|select|open|go to|show|activate|menu|use)\b"#) || pre.isEmpty || hint == .control {
+        if s.has(#"^select (?:all|none|inverse|subject|next|previous)\b"#) {return .choose(s)}
+        if s.has(#"^(?:click|choose|run|press|select|open|go to|show|activate|menu|use)\b"#) || pre.isEmpty || hint == .control ||
+            (post.isEmpty && pre.has(#"\b(?:in|on|inside|using)$"#) && s.has(controlPrefix)) {
             let target = s.replacing(#"^(?:click|choose|run|press|select|open|go to|show|activate|menu|use)\s+"#).replacing(#"^(?:the\s+)?(?:menu\s+)?(?:item\s+)?"#)
             if target.isEmpty || target.has(#"^(?:controls|actions|commands|menu|buttons)$"#) { return .inspect }
             if target.folded != "open" { return .choose(target) }
@@ -399,6 +533,7 @@ struct Planner {
     func suggestions(_ input: String, local:LocalQuery, hint:Route? = nil, now:Date = Date()) -> [Suggestion] {
         let raw = input.clean
         guard !raw.isEmpty else { return [] }
+        if let request=SheetRequest(raw,catalog:catalog) {return [request.suggestion]}
         let single = raw.replacing(#"^(?:open|start|launch|activate|switch to|go to)\s+(?:my |the )?"#)
         // Resolve the complete name before classifying words like "Photos" or
         // "Password" as search scopes. Keep same-name installations selectable.
@@ -428,10 +563,22 @@ struct Planner {
                                folder.lastPathComponent,"Open folder in Finder",icon:"folder",app:folder,completion:folder.path+"/")]
         }
         var rows = [Suggestion]()
-        if local.focus == .file,local.kind == "image",let phrase = local.exactPhrase, phrase.norm.count >= 3 {
-            rows.append(Suggestion(.scanImages,82,"ocr","Look for “\(phrase.limited(48))” inside images",
-                                   "Choose a folder · Up to 150 local images · On-device text recognition",
+        if local.focus == .file, !local.contentTerms.isEmpty {
+            let media = local.kind == "image" ? "images" : local.kind == "movie" ? "videos" : local.kind == "pdf" ? "PDFs" : "files"
+            let description = "Check \(media) that weren’t included in automatic search"
+            rows.append(Suggestion(.scanContents,local.wantsContents ? 68 : 45,local.kind == "image" ? "ocr" : "contents",
+                                   "Search a folder once",description,
                                    icon:"text.viewfinder",verb:"Choose folder"))
+            if local.wantsContents, !raw.has(#"^(?:google|ask|msg|dm|message|send|add|new|make|put|create|schedule|tell|remind|prompt|post|search the web)\b"#) {
+                // An app mentioned within a remembered passage isn't a destination.
+                let outside = raw.replacing(#"["“][^"”]+["”]"#,with:" ")
+                let addressed = catalog.mentioned(in:outside).contains {
+                    $0.before.has(#"^(?:search|find|check|look up)$"#) ||
+                    ($0.after.isEmpty && $0.before.has(#"\b(?:in|using|on)$"#)) ||
+                    ($0.before.isEmpty && $0.after.has(#"^(?:search|find|ask|add|message|send|apply|toggle|choose|run|group|duplicate|split|flatten|align|adjust|bring|fit|arrange|center|zoom|snap|switch|menu|press|select|click|controls)\b"#))
+                }
+                if !addressed {return rows}
+            }
         }
         if local.focus == nil {
             for (app,score) in catalog.matching(single) {
@@ -457,6 +604,14 @@ struct Planner {
         var destination = mentions.first
         if let target = mentions.first(where:{ !$0.app.isBrowser && Grammar.addressedRequest($0) != nil }) {
             destination = target
+        } else if cleaned.has(Grammar.controlPrefix),
+                  let target=mentions.first(where:{$0.after.isEmpty && $0.before.has(#"\b(?:in|on|inside|using)$"#)}) {
+            destination=target
+        } else if let target=mentions.first(where: {
+            !$0.app.isBrowser && $0.before.has(#"\b(?:in|on|within|inside|from)$"#) &&
+                (AppCollection.parse($0) != nil || AppSearchFilter.parse($0) != nil)
+        }), !cleaned.has(#"^(?:google|search the web|look up online)\b"#) {
+            destination=target
         } else if cleaned.has(#"^(?:add|create|new|make|put|log|record|save|jot down|remind me to|find|look for|search|filter|show me)\s+"#),
            let target = mentions.first(where:{ $0.after.isEmpty && $0.before.has(#"\b(?:in|on|into|using|via|to|with)$"#) }) {
             destination = target
@@ -466,17 +621,71 @@ struct Planner {
             destination = target
         }
         let explicitSite = cleaned.captures(#"^(?:check|search|visit|browse|look up|open)\s+(\S+)\s+.+$"#).flatMap { Website.match($0[1]) }
+        let collection=destination.flatMap { match -> AppCollection? in
+            guard local.focus != .clipboard,local.focus != .emoji,explicitSite==nil,Grammar.addressedRequest(match)==nil else {return nil}
+            return AppCollection.parse(match)
+        }
+        let scopedQuery=destination.flatMap { match -> (term:String,filter:AppSearchFilter)? in
+            guard local.focus != .clipboard,local.focus != .emoji,
+                  (explicitSite==nil || match.before.isEmpty),
+                  Grammar.addressedRequest(match)==nil,
+                  !cleaned.has(#"^(?:google|search the web|look up online|visit|browse)\b"#) else {return nil}
+            if match.before.isEmpty,String(cleaned.dropLast(match.after.count)).clean.hasSuffix(":"),!match.after.isEmpty,!Privacy.sensitive(match.after) {
+                return (match.after,AppSearchFilter())
+            }
+            return AppSearchFilter.parse(match)
+        }
+        if mentions.count>1,let chosen=destination,!chosen.app.isBrowser,
+           !cleaned.has(#"^(?:google|search the web|look up online)\b"#),
+           let action=collection.map(UIRequest.browse) ?? scopedQuery.map({UIRequest.search($0.term)}) ?? Grammar.ui(cleaned,match:chosen,hint:hint) {
+            let same=mentions.filter { $0.before==chosen.before && $0.after==chosen.after && !$0.app.isBrowser }
+            if same.count>1,same.filter({catalog.runningPaths.contains($0.app.url.path)}).count != 1 {
+                if case .choose(let term)=action,Grounding.restricted(term) {
+                    return [Self.action(action,app:chosen.app)]
+                }
+                return same.map { match in
+                    let app=match.app
+                    let alias=app.names.first { token in
+                        !same.contains(where:{$0.app != app && $0.app.names.contains(token)})
+                    }
+                    let detail=catalog.runningPaths.contains(app.url.path) ? "Running · Select the intended version" : "Closed · Select a version to see options"
+                    let command=[match.before,alias ?? app.name,match.after].filter{!$0.isEmpty}.joined(separator:" ")
+                    return Suggestion(alias==nil ? .info("Use a unique app name, or run only the version you want.") : .complete(command),
+                                      175,"which-app:"+app.url.path,"Choose "+app.name,detail,app:app.url,
+                                      verb:alias==nil ? "Details" : "Choose")
+                }
+            }
+        }
+        if let collection,let match=destination {
+            return [Self.action(.browse(collection),app:match.app,score:161)]
+        }
+        if let scopedQuery,let match=destination {
+            var row=Self.action(.search(scopedQuery.term),app:match.app,score:160)
+            row.searchFilter=scopedQuery.filter
+            row.row.detail=scopedQuery.filter.detail(scopedQuery.term)
+            return [row]
+        }
         let compose = cleaned.has(#"^(?:msg|message|dm|text|ping|ask|prompt|add|create|send|tell|write|compose|post)\b"#)
             || destination.map { Grammar.addressedRequest($0) != nil } == true
-        if compose || (local.focus != .clipboard && local.focus != .emoji) {
+        let explicitControl = destination.map { match in
+            match.after.isEmpty && match.before.has(#"\b(?:in|using|inside|on)$"#) &&
+            match.before.has(Grammar.controlPrefix) &&
+            !cleaned.has(#"\b(?:clipboard|copied|pasted|copy history)\b"#)
+        } == true
+        if compose || explicitControl || (local.focus != .clipboard && local.focus != .emoji) {
             if let match = destination, match.app.isBrowser,let target = Self.browserControl(match) {
-                rows.append(Self.action(.choose(target),app:match.app))
+                let choice=Self.action(.choose(target),app:match.app)
+                if case .info = choice.action {return [choice]}
+                rows.append(choice)
             } else if let match = destination, !match.app.isBrowser, explicitSite == nil || match.before.isEmpty,
                catalog.exact(single) != match.app || Grammar.addressedRequest(match) != nil,
                !(match.before.isEmpty && match.after.isEmpty),
                !match.before.has(#"^(?:google|search the web|look up online)\b"#),
                !(isEvent && match.app.key == "calendar" && !match.before.isEmpty),
                let action = Grammar.ui(cleaned,match:match,hint:hint) {
+                if case .choose(let term)=action,Grounding.restricted(term) {
+                    return [Self.action(action,app:match.app)]
+                }
                 if case .message(let target,let body) = action,body.isEmpty,
                    target.hasPrefix("@") || target.hasPrefix("#"),target.norm.count >= 2,Executor.validDestination(target) {
                     rows.append(.lookup(target,app:match.app,body:"",score:138))
@@ -484,9 +693,11 @@ struct Planner {
                     rows.append(Self.action(action, app:match.app))
                 }
                 if case .choose(let term) = action,match.before.isEmpty,
+                    !MenuEquivalent.looksLike(term),
                     !match.after.has(#"^(click|press|choose|menu|open|show|go to|use|select|run|activate)\b"#),
                     !term.isEmpty, !Privacy.sensitive(term) {
-                    rows.append(Self.action(.search(term),app:match.app,score:115))
+                    let isControl=term.words.count==1 || term.has(Grammar.controlPrefix)
+                    rows.append(Self.action(.search(term),app:match.app,score:isControl ? 115 : 146))
                 }
             }
         }
@@ -501,6 +712,20 @@ struct Planner {
         // destination must win over a tentative event parsed from that text.
         if rows.contains(where:{[.task,.message,.question].contains($0.action.route)}) {
             rows.removeAll { $0.action.route == .event || $0.row.id == "date-needed" }
+        }
+        // An incomplete question for an app is not a public web query.
+        // Keep the destination and let the user supply just the missing topic.
+        if !rows.contains(where:{$0.score>=120}),local.focus==nil,
+           cleaned.has(#"^(?:what|what's|whats|who|why|where|when|how|did|does|is|are|do|has|have|were|can|could|cmd|command|ctrl|control|option|shift)\b|^⌘"#),
+           let target=mentions.first(where:{!$0.app.isBrowser && $0.before.has(#"\b(?:on|in|inside|from|within)$"#)}) {
+            let app=target.app
+            return [Suggestion(.complete("search \(app.name) for "),150,"app-topic","Search \(app.name) for a topic",
+                               "Type the words you remember",app:app.url,verb:"Edit")]
+        }
+        if !rows.contains(where:{$0.score>=120}),local.focus==nil,
+           cleaned.has(#"^(?:choose|click|press|toggle|select|activate)\s+.+\s+(?:in|using)\s+.+$"#) {
+            return [Suggestion(.info("Use the name of an installed app."),150,"app-missing","Can’t find that app",
+                               "Check the app name",icon:"app.dashed",verb:"Edit")]
         }
         if (!local.isPersonal || (cleaned.has(#"^(?:google|search the web|check twitter|check x)\b"#) && local.focus != .clipboard) ||
             (cleaned.has(#"^(?:open|go to)\b"#) && local.focus == nil && Website.address(single) != nil)) && !isEvent {
@@ -541,16 +766,30 @@ struct Planner {
                 verb = text.isEmpty ? "Find" : "Review"
             }
         case .add(let kind,let text):
-            title = "New \(kind) in \(app.name)"; detail = text; verb = "Compose"
+            title = "New \(kind) in \(app.name)"; detail = text; verb = kind == "task" ? "Review" : "Compose"
         case .search(let query):
             title = "Search \(app.name)"; detail = query; verb = "Search"
+        case .browse(let view):
+            title = "\(view.rawValue) in \(app.name)"
+            detail = view.taskView ? "Read the task list here" : "Read the available list without opening messages"
+            verb = "Read"
         case .choose(let target):
+            if let key=MenuEquivalent(target) {
+                return Suggestion(action,160,"key:"+app.url.path+":"+key.display,"Find \(key.display) in \(app.name)",
+                                  "Review the menu command before it runs",app:app.url,verb:"Find")
+            }
+            if MenuEquivalent.looksLike(target) {
+                return Suggestion(.info("Use a named command or a shortcut like ⌘Z."),165,"app-missing","Unsupported shortcut",
+                                  "Use a Command shortcut with one letter or number",icon:"keyboard",verb:"Edit")
+            }
+            if Grounding.restricted(target) {
+                return Suggestion(.info("Handle this action directly in \(app.name). Nothing was run."),180,"restricted-control",
+                                  "Manual action in \(app.name)","onebar can’t run this control. No app will open.",
+                                  icon:"hand.raised",verb:"Details")
+            }
             title = target.pretty; detail = "Find a control in \(app.name)"; verb = "Find"
         case .inspect:
-            title = "\(app.name) actions"; detail = "Available controls in the front window"; verb = "Browse"
-        case .history(let phrase):
-            title = "Look in older clipboard history"; detail = phrase.isEmpty ? app.name : "\(app.name) · \(phrase)"
-            verb = "Search"
+            title = "\(app.name) actions"; detail = "Browse controls without switching apps"; verb = "Browse"
         }
         let id = request.recipient.map { "message:"+$0.folded.replacing(#"^@"#) } ?? title
         return Suggestion(action,score,"ui:"+app.url.path+":"+id,title,detail,app:app.url,verb:verb)
@@ -576,7 +815,8 @@ struct Planner {
             if let host = target.officialHost { detail += " · Google → " + host }
             else if let name = target.search, target.follow != nil { detail += " · " + name }
             else if target.search == nil { detail += " · " + target.url.absoluteString }
-            return Suggestion(.web(target),score,id,target.display,detail,icon:"globe",app:browser?.url,verb:target.search != nil && target.follow == nil ? "Search" : "Open",completion:completion)
+            return Suggestion(.web(target),score,id,target.display,detail,icon:"globe",app:browser?.url,
+                              verb:target.needsBrowserReview ? "Review" : "Open",completion:completion)
         }
         let clean = s.replacing(#"^(?:open|visit|go to|browse|navigate to|take me to|launch)\s+"#)
         if let url = Website.address(clean) {

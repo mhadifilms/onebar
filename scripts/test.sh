@@ -8,6 +8,6 @@ mkdir -p .qa
 swift build --build-system native
 swiftc -D ONEBAR_PORTABLE_TESTS -swift-version 5 -parse-as-library \
   -I .build/debug/Modules -Xcc -DACCELERATE_NEW_LAPACK \
-  .build/debug/onebar.build/*.swift.o Tests/OneBarCoreTests/*.swift \
+  -Xlinker -filelist -Xlinker .build/debug/onebar.product/Objects.LinkFileList Tests/OneBarCoreTests/*.swift \
   -framework Carbon -framework Accelerate -lz -o .qa/tests
 exec .qa/tests

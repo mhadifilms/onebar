@@ -38,10 +38,12 @@ struct ClipSearch {
     let source: String?
     let vector: Vector
     let interval: DateInterval?
+    let imageQuery: ContentQuery?
     init(_ local: LocalQuery, vector: Vector, now: Date = Date()) {
         self.local = local; self.vector = vector
         phrase = local.keyphrase.norm
         source = local.source?.norm
+        imageQuery = local.kind == "image" || local.exactPhrase != nil ? ContentQuery(local) : nil
         if let age = local.age {
             let calendar = Calendar.current
             let today = calendar.startOfDay(for:now)
@@ -62,6 +64,7 @@ struct IndexedClip {
     private let sourceKey: String, titleKey: String
     let category: Clip.Kind
     let index: String
+    private let imageText: ContentPassage?
     var vector: Vector
     let bytes: Int
     init(_ item: Clip, size: Int = 0) {
@@ -69,7 +72,13 @@ struct IndexedClip {
         sourceKey = item.source.norm; titleKey = title.norm
         let type = item.kind.rawValue
         index = (String(item.text.prefix(4096)) + " " + item.context + " " + type).norm
+        imageText = item.kind == .image ? ContentPassage(item.context,source:"Image") : nil
         vector = Potion.shared?.encode(index) ?? []
+    }
+    func displayTitle(for query:LocalQuery) -> String {
+        guard let imageText else {return title}
+        if imageText.text.count <= 80 {return title.isEmpty ? "Copied image" : title}
+        return ContentQuery(query)?.best(in:[imageText])?.excerpt ?? title
     }
     func score(for q: LocalQuery, vector queryVector: Vector, now: Date = Date()) -> Int? {
         score(ClipSearch(q,vector:queryVector,now:now))
@@ -78,6 +87,7 @@ struct IndexedClip {
         let q = search.local
         guard !q.privateQuery else { return nil }
         let pref = q.focus == .clipboard
+        if q.searchesCopiedImages && category != .image {return nil}
         var points = 0
         if let src = search.source {
             guard !src.isEmpty,!sourceKey.isEmpty,sourceKey.contains(src) || src.contains(sourceKey) else { return nil }
@@ -95,6 +105,14 @@ struct IndexedClip {
             let match = kind == category.rawValue || (category == .file && (kind == "image" ? index.has(#"\b(png|jpg|jpeg|heic|tiff|webp)\b"#) : index.contains(kind)))
             if match { points += 17 }
             else if pref { return nil }
+        }
+        if let query=search.imageQuery,let imageText {
+            if let hit=query.best(in:[imageText]) {return hit.score+points}
+            // An explicit phrase, unlike a broad request for old frames,
+            // must match even if the source and copy date are right.
+            let browsingFrames = pref && (q.age != nil || q.source != nil) &&
+                q.keyphrase.has(#"^(?:reference )?frames?$"#)
+            if !browsingFrames && (q.exactPhrase != nil || q.searchesCopiedImages || q.wantsContents && !q.keywords.isEmpty) {return nil}
         }
         let phrase = search.phrase
         if !phrase.isEmpty && index.contains(phrase) {
@@ -206,7 +224,7 @@ actor ClipboardVault {
                 return ImageText.read(thumb,labels:true)
             }.value
             guard let text = recognized, revision == current, !Task.isCancelled else { return }
-            item.context = String(text.prefix(2500))
+            item.context = String(text.prefix(32_000))
             guard ClipSafety.allowed(item) else { return }
         }
         let hash = item.digest
@@ -295,6 +313,9 @@ actor ClipboardVault {
     private var last = -1
     private var timer: Timer?
     private var asked = false
+    var enteringKey=false {
+        didSet {last=pasteboard.changeCount}
+    }
     var problem: String?
     var paused: Bool {
         get { defaults.bool(forKey:"pauseHistory") }
@@ -322,7 +343,7 @@ actor ClipboardVault {
         let count = pasteboard.changeCount
         guard manual || count != last else { return }
         last = count
-        guard !paused else { return }
+        guard !paused,!enteringKey else { return }
         if !manual && (pasteboard.accessBehavior == .alwaysDeny ||
                        (pasteboard.accessBehavior != .alwaysAllow && asked)) { return }
         let source = sourceName()
@@ -333,6 +354,15 @@ actor ClipboardVault {
         if formats.contains(NSPasteboard.PasteboardType.fileURL.rawValue),
            let files = pasteboard.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL], !files.isEmpty {
             entry = Clip(files.map(\.lastPathComponent).joined(separator:" · "),kind:.file,source:source,fileList:files)
+        } else if let type = pasteboard.availableType(from:[.png,.init("public.jpeg"),.tiff]),
+                  let bytes = pasteboard.data(forType:type), bytes.count <= 20_000_000,
+                  CGImageSourceCreateWithData(bytes as CFData,nil) != nil {
+            // Many browsers offer an image and its alt text together. Preserve
+            // the actual image, but honor privacy signals in either flavor.
+            for type in [NSPasteboard.PasteboardType.string,.URL] where pasteboard.types?.contains(type) == true {
+                if let alt = pasteboard.string(forType:type),!ClipSafety.allowed(Clip(alt,source:source)) {return}
+            }
+            entry = Clip("",kind:.image,source:source,payload:bytes,format:type.rawValue)
         } else if let raw = pasteboard.string(forType:.string) ?? pasteboard.string(forType:.URL),
                   raw.utf8.count <= 96_000, !raw.clean.isEmpty {
             let text = raw.clean
@@ -344,9 +374,6 @@ actor ClipboardVault {
                 if !display.has(#"^https?://"#) { title = display }
             }
             entry = Clip(raw,kind:link ? .link : .text,source:source,context:String(title.prefix(300)))
-        } else if let type = pasteboard.availableType(from:[.png,.init("public.jpeg"),.tiff]),
-                  let bytes = pasteboard.data(forType:type) {
-            entry = Clip("",kind:.image,source:source,payload:bytes,format:type.rawValue)
         }
         guard pasteboard.changeCount == count, let entry else { return }
         asked = false

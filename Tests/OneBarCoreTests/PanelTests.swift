@@ -24,17 +24,20 @@ final class PanelTests:XCTestCase {
             board.releaseGlobally()
             try? FileManager.default.removeItem(at:path)
         }
-        let demo = DesktopApp("Example",id:"org.example.demo")
-        let missing = try await HelperBridge.attach(app:demo,pid:0,allowStart:false,defaults:prefs)
-        XCTAssertNil(missing)
         AppDefaults.register(in:prefs)
-        XCTAssertFalse(prefs.bool(forKey:Jev.enabledKey))
-        XCTAssertFalse(prefs.bool(forKey:"allowHelper"))
-        let disabled = try await HelperBridge.attach(app:demo,pid:0,allowStart:true,defaults:prefs)
-        XCTAssertNil(disabled)
+        XCTAssertTrue(prefs.bool(forKey:Jev.enabledKey))
+        XCTAssertTrue(prefs.bool(forKey:"automaticContents"))
         let vault = ClipboardVault(directory:path,key:SymmetricKey(size:.bits256))
         var read = false
         let watcher = ClipboardWatcher(pasteboard:board,vault:vault,defaults:prefs,sourceName:{ read=true; return "Example" })
+        XCTAssertFalse(watcher.paused)
+        watcher.enteringKey=true
+        board.setString("Temporary pasted key",forType:.string)
+        watcher.tick(manual:true)
+        watcher.enteringKey=false
+        watcher.tick()
+        XCTAssertFalse(read,"pasting into the Jev key sheet must not record it")
+        watcher.paused = true
         XCTAssertTrue(watcher.paused)
         board.setString("Unrecorded",forType:.string)
         watcher.tick(manual:true)
@@ -50,13 +53,12 @@ final class PanelTests:XCTestCase {
         ui.palette.onAccept()
         for _ in 0..<100 where !settings { try await Task.sleep(nanoseconds:10_000_000) }
         XCTAssertTrue(settings)
-        watcher.paused = false
-        prefs.set(true,forKey:Jev.enabledKey)
-        prefs.set(true,forKey:"allowHelper")
+        prefs.set(false,forKey:Jev.enabledKey)
+        prefs.set(false,forKey:"automaticContents")
         AppDefaults.register(in:prefs)
-        XCTAssertFalse(watcher.paused)
-        XCTAssertTrue(prefs.bool(forKey:Jev.enabledKey))
-        XCTAssertTrue(prefs.bool(forKey:"allowHelper"))
+        XCTAssertTrue(watcher.paused)
+        XCTAssertFalse(prefs.bool(forKey:Jev.enabledKey))
+        XCTAssertFalse(prefs.bool(forKey:"automaticContents"))
     }
 
     @MainActor func testSearchToClipboard() async throws {
@@ -205,7 +207,7 @@ final class PanelTests:XCTestCase {
         ui.readContext = { app in
             reads.append(app.name)
             return UISnapshot(window:"test",pid:123,token:"fixture",frame:CGRect(x:0,y:0,width:700,height:500),
-                              controls:[person,channel,irrelevant,UIControl(id:"new",role:"AXButton",label:"New message")],label:"test app")
+                              controls:[person,channel,irrelevant,UIControl(id:"new",role:"AXButton",label:"New message",rect:CGRect(x:8,y:8,width:160,height:32),pressed:true)],label:"test app")
         }
         palette.show("ask tansy on slack where the")
         XCTAssertEqual(palette.last.rows.first?.title,"Message Tansy in Slack")
@@ -339,5 +341,66 @@ final class PanelTests:XCTestCase {
         XCTAssertFalse(palette.last.allowJev)
         XCTAssertTrue(palette.last.status.contains("Private"))
         XCTAssertFalse(palette.panel.isKeyWindow)
+    }
+}
+
+extension PanelTests {
+    @MainActor func testInlineAnswers() async throws {
+        let folder=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let board=NSPasteboard.withUniqueName()
+        let prefs="onebar-inline-"+UUID().uuidString
+        let settings=UserDefaults(suiteName:prefs)!
+        let watcher=ClipboardWatcher(pasteboard:board,vault:ClipboardVault(directory:folder,key:SymmetricKey(size:.bits256)),
+                                     defaults:settings,sourceName:{"Answer test"})
+        var launched=false
+        let ui=Coordinator(watcher:watcher,catalog:sampleCatalog,launchApp:{_ in launched=true})
+        ui.readContext={_ in launched=true;return nil}
+        let panel=ui.palette
+        panel.previewOrigin = .zero
+        panel.panel.level=NSWindow.Level(rawValue:Int(CGWindowLevelForKey(.desktopWindow))-1)
+        defer {
+            ui.dismiss()
+            board.releaseGlobally()
+            settings.removePersistentDomain(forName:prefs)
+            try? FileManager.default.removeItem(at:folder)
+        }
+        panel.show("")
+        XCTAssertTrue(panel.panel.frame.width<=560)
+        XCTAssertFalse(panel.panel.canBecomeKey)
+        let field=panel.panel.contentView?.subviews.compactMap {$0 as? NSTextField}.first(where:{$0.isEditable})
+        if let field {XCTAssertEqual(field.placeholderString,"search anything.")}
+        for (question,expected) in [("82 * 8","656"),("150 min to hours","2.5 h"),("20% of 65","13"),
+                                    ("we split a $95 meal six ways with 18% tip","$18.68"),
+                                    ("how long to upload 80 GB at 50 Mbps?","3 hr 33 min 20 sec"),
+                                    ("how big is 45 min at 100 Mbps?","33.75 GB"),
+                                    ("days between 2026-12-01 and 2027-01-01","31 days")] {
+            panel.setText(question)
+            XCTAssertTrue(panel.last.inlineAnswer,question)
+            XCTAssertEqual(panel.last.rows.count,1,question)
+            XCTAssertEqual(panel.last.rows.first?.title,expected,question)
+            XCTAssertEqual(panel.last.rows.first?.verb,"Copy")
+            XCTAssertFalse(panel.last.allowJev,question)
+            XCTAssertFalse(panel.last.busy,question)
+            XCTAssertTrue(ui.jobs.entries.isEmpty)
+        }
+        try await Task.sleep(nanoseconds:530_000_000)
+        XCTAssertEqual(panel.last.rows.first?.title,"31 days")
+        panel.onAccept()
+        XCTAssertEqual(board.string(forType:.string),"31 days")
+        XCTAssertFalse(panel.visible)
+        panel.show("3pm PT tomorrow in London")
+        XCTAssertTrue(panel.last.inlineAnswer)
+        panel.onCancel()
+        XCTAssertFalse(panel.visible)
+        panel.show("6*7")
+        panel.onPick(0)
+        XCTAssertEqual(board.string(forType:.string),"42")
+        panel.show("search Slack for 42")
+        XCTAssertFalse(panel.last.inlineAnswer)
+        XCTAssertEqual(panel.last.rows.first?.title,"Search Slack")
+        panel.setText("meet Sam tomorrow at 3pm PT")
+        XCTAssertFalse(panel.last.inlineAnswer)
+        XCTAssertEqual(panel.last.rows.first?.verb,"Review")
+        XCTAssertFalse(launched)
     }
 }

@@ -4,7 +4,8 @@
 #
 #   scripts/preview-panel.sh [--light|--dark] [--out DIR] state...
 #
-# States: empty results second action review review-long busy busy-rows none footer long typing
+# States: empty app-results results second action review review-long busy busy-rows none footer long typing queue queue-typing
+#         answer answer-long answer-job draft keyboard motion
 # ONEBAR_PREVIEW_BIN picks the harness binary (default .qa/PanelPreview).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,7 +29,11 @@ for name in "$@"; do
   "$bin" "$name" "$id" "$look" &
   pid=$!
   trap 'kill "$pid" 2>/dev/null || true' EXIT
-  for ((n=0; n<60; n++)); do if [[ -s "$id" ]]; then break; fi; sleep 0.08; done
+  for ((n=0; n<60; n++)); do
+    if [[ -s "$id" ]]; then break; fi
+    if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; exit 1; fi
+    sleep 0.08
+  done
   sleep 0.5
   screencapture -x -o -l"$(cat "$id")" "$out/$name.png"
   kill "$pid" 2>/dev/null || true

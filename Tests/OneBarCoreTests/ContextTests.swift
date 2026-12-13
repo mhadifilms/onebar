@@ -20,15 +20,14 @@ private final class DirectoryFixture: UITransport {
         switch op {
         case .click(let item): operations.append("click "+item.label)
         case .type(let item,let text): operations.append("fill "+item.label+" "+text)
+        case .refineSearch:throw DesktopProblem.unavailable
         case .completionLetter(_,let letter):operations.append("prefix "+letter)
-        case .key(let key):operations.append("key "+key)
         }
         guard step + 1 < states.count else {throw OnebarError("Unexpected action")}
         step += 1
     }
     func executor(app:DesktopApp = sampleCatalog.exact("Messenger")!) -> Executor {
         let exec = Executor(app:app,driver:self,pid:591)
-        exec.requireForeground = false
         return exec
     }
 }
@@ -43,7 +42,7 @@ private func box(_ value:String = "", label:String = "To",role:String = "AXTextF
 private func contact(_ title:String,_ y:Int = 380,_ role:String="AXOption") -> UIControl {
     UIControl(id:"\(title).\(y)",role:role,label:title,rect:CGRect(x:195,y:y,width:230,height:32),pressed:role=="AXOption")
 }
-private let newMessage = UIControl(id:"new",role:"AXButton",label:"New message")
+private let newMessage = UIControl(id:"new",role:"AXButton",label:"New message",rect:CGRect(x:8,y:8,width:160,height:32),pressed:true)
 private let tanOptions = [contact("Tansy Reed"),contact("Tanya Chen",330),contact("Tanner (away)",491)]
 private func verifyNoAction(_ action:() async throws -> Execution,line:UInt = #line) async {
     do {_ = try await action();XCTAssertTrue(false,"Expected refusal",line:line)}
@@ -182,7 +181,7 @@ final class ContextTests:XCTestCase {
         let truncated = DirectoryFixture([view([box()]),view([box("ta")]+tanOptions)])
         await verifyNoAction {try await truncated.executor().lookup("tan")}
         XCTAssertEqual(truncated.operations,["fill To tan"])
-        let duplicate = DirectoryFixture([view([newMessage,UIControl(id:"also",role:"AXButton",label:"New chat")])])
+        let duplicate = DirectoryFixture([view([newMessage,UIControl(id:"also",role:"AXButton",label:"New chat",rect:CGRect(x:175,y:8,width:160,height:32),pressed:true)])])
         XCTAssertFalse(Executor.canLookUp("tan",in:duplicate.active))
         await verifyNoAction {try await duplicate.executor().lookup("tan")}
         XCTAssertTrue(duplicate.operations.isEmpty)
@@ -263,79 +262,6 @@ final class ContextTests:XCTestCase {
         XCTAssertTrue(mock.operations.isEmpty)
     }
 
-    func testHelperSelection() throws {
-        XCTAssertEqual(HelperBridge.accessibleLabel("Description: To"),"To")
-        XCTAssertEqual(HelperBridge.accessibleLabel("Description: To",title:"tan",fieldValue:"tan"),"To")
-        XCTAssertEqual(HelperBridge.accessibleLabel("Description: Message to Sam",title:"Draft",fieldValue:"Draft"),"Message to Sam")
-        XCTAssertEqual(HelperBridge.accessibleLabel("Description: People",title:"Description: Group"),"Description: Group")
-        XCTAssertEqual(HelperBridge.accessibleLabel("Description: People"),"People")
-        XCTAssertEqual(HelperBridge.accessibleLabel("Value: example"),"")
-        XCTAssertEqual(HelperBridge.accessibleLabel("New message"),"New message")
-        func confirmation(_ changes:[String:Any] = [:],ok:Bool = true,before:String = "initial") throws -> String? {
-            var evidence:[String:Any] = ["exactValueMatch":true,"exactValueMatchSource":"refreshed_live_element",
-                                         "afterFocusedNodeID":"input","afterTargetFocused":true]
-            evidence.merge(changes) {_,new in new}
-            let ack:[String:Any] = ["ok":ok,"dispatchSucceeded":true,"preStateToken":before,"postStateToken":"after",
-                                    "verification":evidence]
-            let response = try JSONDecoder().decode(HelperBridge.Ack.self,from:JSONSerialization.data(withJSONObject:ack))
-            return response.verifiedToken(before:"initial",node:"input")
-        }
-        XCTAssertEqual(try confirmation(),"after")
-        XCTAssertNil(try confirmation(ok:false))
-        XCTAssertNil(try confirmation(before:"obsolete"))
-        XCTAssertNil(try confirmation(["exactValueMatch":false,"exactSelectionMatch":true]))
-        XCTAssertNil(try confirmation(["exactValueMatchSource":"preview"]))
-        XCTAssertNil(try confirmation(["afterFocusedNodeID":"other"]))
-        XCTAssertNil(try confirmation(["afterTargetFocused":false]))
-        let browser = sampleCatalog.exact("Safari")!
-        func extract(_ text:String? = nil,kind:SelectionReference = .text,role:String = "AXTextArea",
-                     parent:String = "AXWindow",window:String = "active",focus:String = "field",
-                     source:String = "attributed-visible-range",flags:[String] = ["focused"],
-                     items:[String] = [],extras:[[String:Any]] = []) throws -> SelectionContent {
-            var summary:[String:Any] = ["focusedNodeID":focus,"selectedTextSource":source,"selectedNodeIDs":items]
-            if let text {summary["selectedText"] = text}
-            let nodes:[[String:Any]] = [
-                ["nodeID":"ancestor","index":0,"rawRole":parent],
-                ["nodeID":"field","index":1,"parentIndex":0,"rawRole":role,"flags":flags,
-                 "value":["preview":"Unselected text should never appear in a draft"]]
-            ]
-            let object:[String:Any] = ["window":["pid":93,"bundleID":browser.bundleID,"windowID":window],
-                                       "tree":["nodes":nodes+extras],"selectionSummary":summary]
-            let data = try JSONSerialization.data(withJSONObject:object)
-            let view = try JSONDecoder().decode(HelperBridge.SelectionWindow.self,from:data)
-            return try view.content(kind,from:browser,pid:93,windowID:"active")
-        }
-        XCTAssertEqual(try extract("Two lines\nof text").value,"Two lines of text")
-        XCTAssertEqual(try extract("https://example.org/cut").kind,.link)
-        XCTAssertNil(try? extract())
-        XCTAssertNil(try? extract("example",window:"changed"))
-        XCTAssertNil(try? extract("example",role:"AXSecureTextField"))
-        XCTAssertNil(try? extract("example",parent:"AXSecureTextField"))
-        XCTAssertNil(try? extract("example",focus:"other"))
-        XCTAssertNil(try? extract("example",source:"value"))
-        XCTAssertNil(try? extract("example",flags:["hidden"]))
-        XCTAssertNil(try? extract("API_KEY=fixture123890"))
-        XCTAssertNil(try? extract(String(repeating:"x",count:900)))
-        XCTAssertNil(try? extract("example",kind:.file))
-        XCTAssertNil(try? extract(kind:.file,items:["field","ancestor"]))
-        let page:[String:Any] = ["nodeID":"page","rawRole":"AXWebArea","url":"https://example.org/video",
-                                 "frameAppKit":["x":0,"y":0,"width":640,"height":460]]
-        var other = page
-        other["nodeID"] = "other"
-        other["url"] = "https://example.org/different"
-        XCTAssertEqual(try extract(kind:.link,extras:[page]).value,"https://example.org/video")
-        XCTAssertNil(try? extract(kind:.link,extras:[page,other]))
-        XCTAssertNil(try? extract(kind:.text,extras:[page]))
-        let file = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-            .appendingPathComponent("Scene notes \(UUID().uuidString).txt")
-        try Data().write(to:file)
-        defer {try? FileManager.default.removeItem(at:file)}
-        let row:[String:Any] = ["nodeID":"row","index":2,"rawRole":"AXRow","parentIndex":0]
-        let link:[String:Any] = ["nodeID":"file","index":3,"rawRole":"AXCell","parentIndex":2,"url":file.absoluteString]
-        XCTAssertEqual(try extract(kind:.file,items:["row"],extras:[row,link]).value,file.path)
-        XCTAssertNil(try? extract(kind:.file,extras:[row,link]))
-    }
-
     @MainActor func testContextPanel() async throws {
         let board = NSPasteboard.withUniqueName()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -385,10 +311,10 @@ final class ContextTests:XCTestCase {
         XCTAssertEqual(panel.last.selected,1)
         panel.onAccept()
         panel.onAccept()
-        try await waitFor {connections==2 && fixture.operations.count==4 && !panel.visible}
+        try await waitFor {connections==2 && fixture.operations.count==4 && panel.visible && panel.last.status.hasPrefix("Draft ready")}
         XCTAssertEqual(fixture.operations,["click New message","fill To tan","click Tansy Reed","fill Message to Tansy Reed sample"])
         try await Task.sleep(nanoseconds:180_000_000)
-        XCTAssertFalse(panel.visible)
+        XCTAssertTrue(panel.visible && panel.last.jobs.first?.detail.hasPrefix("Draft ready")==true)
         ui.connect = {_ in throw OnebarError("Unexpected app connection")}
         panel.show("ask Tansy on Slack where the cut is")
         panel.onComplete()
@@ -514,12 +440,12 @@ final class ContextTests:XCTestCase {
         panel.onAccept()
         try await waitFor {panel.last.reviewing}
         panel.onAccept()
-        try await waitFor {combination.operations.count==4 && !panel.visible}
+        try await waitFor {combination.operations.count==4 && panel.visible && panel.last.status.hasPrefix("Draft ready")}
         XCTAssertEqual(originalReads,1)
         XCTAssertEqual(combination.operations,["click New message","fill To tan","click Tanya Chen","fill Message to Tanya Chen "+safe.value])
         XCTAssertEqual(board.changeCount,change)
         try await Task.sleep(nanoseconds:180_000_000)
-        XCTAssertFalse(panel.visible)
+        XCTAssertTrue(panel.visible && panel.last.jobs.first?.detail.hasPrefix("Draft ready")==true)
         let assistant = DirectoryFixture([view([box(label:"Prompt")]),view([box("summarize this — "+safe.value,label:"Prompt")])])
         ui.connect = { app in assistant.executor(app:app) }
         panel.show("ask ChatGPT to summarize this")
@@ -527,10 +453,10 @@ final class ContextTests:XCTestCase {
         try await waitFor {panel.last.reviewing}
         XCTAssertTrue(assistant.operations.isEmpty)
         panel.onAccept()
-        try await waitFor {assistant.operations.count==1 && !panel.visible}
+        try await waitFor {assistant.operations.count==1 && panel.visible && panel.last.status.hasPrefix("Draft ready")}
         XCTAssertEqual(assistant.operations,["fill Prompt summarize this — "+safe.value])
         try await Task.sleep(nanoseconds:180_000_000)
-        XCTAssertFalse(panel.visible)
+        XCTAssertTrue(panel.visible && panel.last.jobs.first?.detail.hasPrefix("Draft ready")==true)
         XCTAssertEqual(board.changeCount,change)
 
         // Return on the first result, without manually selecting “Find”.
@@ -558,7 +484,7 @@ final class ContextTests:XCTestCase {
         XCTAssertEqual(panel.last.previewText,safe.value)
         XCTAssertEqual(originalReads,before+1)
         panel.onAccept()
-        try await waitFor {fallback.operations.count==4 && !panel.visible}
+        try await waitFor {fallback.operations.count==4 && panel.visible && panel.last.status.hasPrefix("Draft ready")}
         XCTAssertEqual(fallback.operations.last,"fill Message to Tansy Reed "+safe.value)
         XCTAssertEqual(board.changeCount,change)
     }

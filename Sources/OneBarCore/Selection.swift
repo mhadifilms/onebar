@@ -120,7 +120,7 @@ struct SelectionSource: Sendable {
         }
         try checkSource()
         guard !ClipSafety.excluded([],source:app.name) else {throw SelectionContent.protected}
-        let transport = try await Desktop.transport(app,pid:pid,allowStart:false)
+        let transport = try await Desktop.transport(app,pid:pid)
         try checkSource()
         let content = try await transport.selection(kind,from:app)
         try checkSource()

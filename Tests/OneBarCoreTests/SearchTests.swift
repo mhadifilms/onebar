@@ -8,8 +8,8 @@ import Security
 @testable import onebar
 
 private actor ProgressRecorder {
-    var last: ImageScan.Progress?
-    func record(_ p:ImageScan.Progress) { last = p }
+    var last: ContentScan.Progress?
+    func record(_ p:ContentScan.Progress) { last = p }
 }
 private func localSearch(_ s:String) -> LocalQuery { LocalQuery(s,catalog:sampleCatalog) }
 private func makeDirectory() throws -> URL {
@@ -409,7 +409,7 @@ final class SearchTests:XCTestCase {
         XCTAssertTrue(ImageText.caption(in:"HELLO – Deal with it!",query:"deal with it"))
         let query=localSearch("the meme from 10th grade of ari wearng sunglasses saying deal with it")
         let progress=ProgressRecorder()
-        try await ImageScan(folder:dir,query:query).run { p in await progress.record(p) }
+        try await ContentScan(folder:dir,query:query).run { p in await progress.record(p) }
         let state = await progress.last
         let last=try XCTUnwrap(state)
         XCTAssertTrue(last.done)

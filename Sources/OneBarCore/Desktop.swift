@@ -1,7 +1,6 @@
 import Foundation
 import AppKit
 import ApplicationServices
-import Carbon.HIToolbox
 
 // Only propagate the kind of list, never the surrounding conversation text.
 enum ConversationScope: Sendable {
@@ -27,6 +26,52 @@ enum ConversationScope: Sendable {
     }
 }
 
+/// A menu item's declared key equivalent, never a request to post key events.
+struct MenuEquivalent:Equatable,Sendable {
+    let key:String
+    let modifiers:Int
+
+    init?(key:String,modifiers:Int) {
+        // AX defaults to Command. Bit 3 explicitly removes it.
+        guard (0...7).contains(modifiers),key.utf8.count==1,key.has(#"^[a-z0-9]$"#) else {return nil}
+        self.key=key.uppercased()
+        self.modifiers=modifiers
+    }
+
+    static func looksLike(_ text:String) -> Bool {
+        text.has(#"^(?:[⌘⇧⌃⌥]|(?:cmd|command|ctrl|control|opt|option|shift|alt)\s*(?:\+|\s+[a-z0-9]$|\s+(?:cmd|command|ctrl|control|opt|option|shift|alt)\b))"#)
+    }
+
+    init?(_ phrase:String) {
+        guard phrase.count<=48,Self.looksLike(phrase),!phrase.has(#"\+\s*\+|\+$"#) else {return nil}
+        var value=phrase.clean.lowercased()
+        for (symbol,word) in [("⌘","cmd"),("⇧","shift"),("⌥","opt"),("⌃","ctrl")] {
+            value=value.replacingOccurrences(of:symbol,with:" "+word+" ")
+        }
+        let tokens=value.split(whereSeparator:{$0==" " || $0=="+"})
+        guard (2...5).contains(tokens.count),let key=tokens.last else {return nil}
+        var bits=0,command=false
+        for token in tokens.dropLast() {
+            let bit:Int
+            switch token {
+            case "command","cmd":guard !command else {return nil};command=true;continue
+            case "shift":bit=1
+            case "option","opt","alt":bit=2
+            case "control","ctrl":bit=4
+            default:return nil
+            }
+            guard bits & bit==0 else {return nil}
+            bits |= bit
+        }
+        guard command else {return nil}
+        self.init(key:String(key),modifiers:bits)
+    }
+
+    var display:String {
+        (modifiers & 4 != 0 ? "⌃":"")+(modifiers & 2 != 0 ? "⌥":"")+(modifiers & 1 != 0 ? "⇧":"")+"⌘"+key
+    }
+}
+
 struct UIControl: Identifiable, Equatable, Sendable {
     var id: String
     var role: String
@@ -42,9 +87,30 @@ struct UIControl: Identifiable, Equatable, Sendable {
     var link: URL?
     var menu: String = ""
     var scope: ConversationScope = .none
+    var inSearchGroup = false
+
+    // Some search dialogs name the group "Search" and its only editor "Query".
+    // Don't carry the group's meaning through a result list or another control.
+    static func searchChildren(role:String, label:String, inherited:Bool) -> Bool {
+        if role == "AXGroup", label.clean.folded == "search" { return true }
+        return inherited && label.clean.isEmpty &&
+            ["AXGroup","AXScrollArea","AXSplitGroup","AXToolbar"].contains(role)
+    }
+
     // Ephemeral proof of an exact write when a transport supplies only a
     // short preview on readback. Valid for one unchanged snapshot.
     var verifiedInputHash: Int?
+    var form=FormScope()
+    var canConfirm=false
+    var isNativeSearch=false
+    var truncated=false
+    var submenu=false
+    var origin:WindowIdentity?
+    var parentID:String?
+    var childIndex:Int?
+    var linkedList:String?
+    var shortcut:MenuEquivalent?
+    var matchedKey=false
     var actionable: Bool { enabled && (editable || pressed || ["AXButton","AXLink","AXMenuItem","AXRadioButton","AXCheckBox","AXRow","AXCell","AXTab","AXPopUpButton","AXComboBox","AXMenuBarItem"].contains(role)) }
     var key: String { label.norm }
     var isBlank: Bool {
@@ -95,6 +161,7 @@ struct UISnapshot: Sendable {
     var frame:CGRect
     var controls:[UIControl]
     var label:String
+    var incompleteMenu=false
     var inputs:[UIControl] { controls.filter { $0.enabled && $0.editable } }
     func has(_ pattern:String) -> Bool { controls.contains { $0.label.has(pattern) } }
     func sees(_ text:String) -> Bool {
@@ -106,19 +173,25 @@ struct UISnapshot: Sendable {
 enum DesktopOperation {
     case click(UIControl)
     case type(UIControl,String)
+    case refineSearch(UIControl,CompletedSearch,String)
     /// A single letter in a focused completion field. Some rich editors discard AXValue writes.
     case completionLetter(UIControl,String)
-    case key(String)
 }
 
 protocol UITransport: AnyObject {
+    var canUseSearchMenu:Bool {get}
     func read(menu:[String]) async throws -> UISnapshot
     func perform(_ op:DesktopOperation, on state:UISnapshot) async throws
+    func submit(_ action:Submission, on state:UISnapshot) async throws
+    func restoreFilter(_ field:UIControl,query:String,on state:UISnapshot) async throws
     func selection(_ kind:SelectionReference,from app:DesktopApp) async throws -> SelectionContent
 }
 
 extension UITransport {
-    // The helper exposes web-area URLs, but a text field's value or an
+    var canUseSearchMenu:Bool {false}
+    func submit(_ action:Submission,on state:UISnapshot) async throws {throw DesktopProblem.unavailable}
+    func restoreFilter(_ field:UIControl,query:String,on state:UISnapshot) async throws {throw DesktopProblem.unavailable}
+    // Only a visible web area is evidence of the current page. An
     // arbitrary page link is never evidence of selected text.
     func selection(_ kind:SelectionReference,from app:DesktopApp) async throws -> SelectionContent {
         guard app.isBrowser, kind == .link || kind == .automatic else {throw DesktopProblem.permission}
@@ -135,11 +208,72 @@ enum DesktopProblem {
     static let permission = OnebarError("Enable Accessibility in onebar Settings to use app controls.")
     static let occupied = OnebarError("I left the existing draft untouched.")
     static let unverified = OnebarError("Check the app. I couldn’t verify the change, so I stopped.")
+    static let inactive = OnebarError("No running window. Nothing was opened.")
+    static let noWindow = OnebarError("The app is running, but macOS isn’t exposing a window to onebar.")
+    static let hiddenWindow = OnebarError("The window is hidden, minimized or on another desktop.")
+    static let ambiguousWindow = OnebarError("Several windows are available and none is selected.")
+    static let focusChanged = OnebarError("Focus changed. Stopped without another action.")
+}
+
+struct WindowCandidate {
+    var focused:Bool,main:Bool,standard:Bool,available:Bool
+
+    /// AXWindows can contain duplicate handles, or even the application
+    /// itself when no usable window is available. Preserve ordering and
+    /// stop if filtering would redirect a selected window to another one.
+    static func distinct<T: Hashable>(_ listed: [T], focused: T?, main: T?,
+                                      isWindow: (T) -> Bool) throws -> [T] {
+        let selected = [focused,main].compactMap { $0 }
+        var seen = Set<T>(), windows = [T]()
+        for handle in listed + selected where seen.insert(handle).inserted {
+            if isWindow(handle) { windows.append(handle) }
+            else if selected.contains(handle) { throw DesktopProblem.noWindow }
+        }
+        guard !windows.isEmpty else { throw DesktopProblem.noWindow }
+        return windows
+    }
+
+    static func select(_ windows:[Self]) throws -> Int {
+        guard !windows.isEmpty else {throw DesktopProblem.noWindow}
+        // An unavailable focused window must not redirect an edit into an
+        // unrelated document. Ignore utility panels for the fallback.
+        for key in [\Self.focused,\Self.main] {
+            let matches=windows.indices.filter {windows[$0][keyPath:key]}
+            if matches.count>1 {throw DesktopProblem.ambiguousWindow}
+            if let index=matches.first {
+                guard windows[index].available else {throw DesktopProblem.hiddenWindow}
+                return index
+            }
+        }
+        let eligible=windows.indices.filter {windows[$0].standard && windows[$0].available}
+        guard !eligible.isEmpty else {throw DesktopProblem.hiddenWindow}
+        guard eligible.count==1 else {throw DesktopProblem.ambiguousWindow}
+        return eligible[0]
+    }
+}
+
+/// Pin the application instance and the user's original foreground separately.
+/// A queued job must never attach to an app that restarted while it was waiting.
+struct RunningTarget:Sendable {
+    let pid:pid_t
+    let launch:Date?
+    let foreground:pid_t
+    let app:DesktopApp
+    @MainActor init(_ app:DesktopApp) throws {
+        guard let pid=Desktop.currentPID(app),let process=NSRunningApplication(processIdentifier:pid),
+              let foreground=NSWorkspace.shared.frontmostApplication?.processIdentifier else {throw DesktopProblem.inactive}
+        self.pid=pid;self.app=app;self.foreground=foreground;launch=process.launchDate
+    }
+    func check() throws {
+        try Task.checkCancellation()
+        guard let process=NSRunningApplication(processIdentifier:pid),!process.isTerminated,process.launchDate==launch,
+              process.bundleIdentifier == app.bundleID,process.bundleURL?.resolvingSymlinksInPath().path == app.url.resolvingSymlinksInPath().path
+        else {throw DesktopProblem.stale}
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground else {throw DesktopProblem.focusChanged}
+    }
 }
 
 enum Desktop {
-    static let helper = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/BackgroundComputerUse.app")
-    static let helperID = "xyz.dubdub.backgroundcomputeruse"
     @MainActor static func activate(_ app:DesktopApp) async throws -> pid_t {
         guard app.url.isFileURL, app.url.pathExtension == "app",
               Bundle(url:app.url)?.bundleIdentifier == app.bundleID else { throw OnebarError("This app moved. Refresh the app list.") }
@@ -157,29 +291,42 @@ enum Desktop {
         } else if !NSWorkspace.shared.open(url) { throw OnebarError("The default browser did not open this link.") }
     }
     @MainActor static func currentPID(_ app:DesktopApp) -> pid_t? {
-        NSRunningApplication.runningApplications(withBundleIdentifier:app.bundleID).first { !$0.isTerminated }?.processIdentifier
+        let path=app.url.resolvingSymlinksInPath().path
+        let matches=NSRunningApplication.runningApplications(withBundleIdentifier:app.bundleID).filter {
+            !$0.isTerminated && $0.bundleURL?.resolvingSymlinksInPath().path == path
+        }
+        return matches.count == 1 ? matches[0].processIdentifier : nil
     }
-    @MainActor static func needsDirectAccess(_ app:DesktopApp) -> Bool {
-        !AXIsProcessTrusted() && NSRunningApplication.runningApplications(withBundleIdentifier:app.bundleID)
-            .contains(where:{ !$0.isTerminated && $0.activationPolicy == .accessory })
-    }
-    static func transport(_ app:DesktopApp,pid:pid_t,allowStart:Bool = true) async throws -> UITransport {
-        if AXIsProcessTrusted() { return NativeAccessibility(pid:pid) }
-        guard let helper = try await HelperBridge.attach(app:app,pid:pid,allowStart:allowStart) else { throw DesktopProblem.permission }
-        return helper
+    static func transport(_ app:DesktopApp,pid:pid_t,session:RunningTarget? = nil) async throws -> UITransport {
+        guard AXIsProcessTrusted() else { throw DesktopProblem.permission }
+        return NativeAccessibility(pid:pid,session:session)
     }
 }
 
 /// The direct path uses macOS Accessibility. Handles exist for one snapshot only.
 /// Avoid an app-wide keyboard fallback when a specific control cannot be verified.
 final class NativeAccessibility: UITransport {
+    // AXPress on an application's menu bar can implicitly activate it.
+    // A background search stays inside its window or stops.
+    var canUseSearchMenu:Bool {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }
     private let pid: pid_t
     private let app: AXUIElement
     private var handles = [String:AXUIElement]()
+    // AX lists can gain dozens of suggestions between two reads. The index
+    // in a traversal is not the identity of the field receiving the query.
+    // Keep an element's identity only while it survives consecutive reads.
+    private var identities = [AXUIElement:String]()
+    private var nextIdentity:UInt64 = 0
     private var latest = ""
     private var verificationField: AXUIElement?
-    init(pid:pid_t) {
+    private var liveFilter:(field:AXUIElement,list:AXUIElement,query:String)?
+    private var previousSearch:CompletedSearch?
+    private let session:RunningTarget?
+    init(pid:pid_t,session:RunningTarget? = nil) {
         self.pid = pid
+        self.session=session
         app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app,0.35)
         AXUIElementSetAttributeValue(app,"AXManualAccessibility" as CFString,kCFBooleanTrue)
@@ -279,12 +426,13 @@ final class NativeAccessibility: UITransport {
         throw SelectionContent.unavailable
     }
 
-    private func describe(_ e:AXUIElement,id:String,menu:String) -> UIControl? {
-        let keys = ["AXRole","AXSubrole","AXTitle","AXDescription","AXValue","AXPlaceholderValue","AXFocused","AXEnabled","AXExpanded","AXURL","AXHidden"]
+    private func describe(_ e:AXUIElement,id:String,menu:String,resultRow:Bool=false, container:((String,String,String) -> Void)? = nil) -> UIControl? {
+        let keys = ["AXRole","AXSubrole","AXTitle","AXDescription","AXValue","AXPlaceholderValue","AXFocused","AXEnabled","AXExpanded","AXURL","AXHidden","AXProtectedContent","AXHelp"]
         var raw:CFArray?
         guard AXUIElementCopyMultipleAttributeValues(e,keys as CFArray,AXCopyMultipleAttributeOptions(rawValue:0),&raw) == .success,
               let values = raw as? [Any], values.count == keys.count,
-              let role = values[0] as? String, values[1] as? String != "AXSecureTextField",values[10] as? Bool != true else { return nil }
+              let role = values[0] as? String, values[1] as? String != "AXSecureTextField",values[10] as? Bool != true,
+              values[11] as? Bool != true else { return nil }
         let placeholder = values[5] as? String ?? ""
         let desc = values[3] as? String ?? ""
         let val = values[4] as? String ?? ""
@@ -292,160 +440,253 @@ final class NativeAccessibility: UITransport {
         var text = (values[2] as? String ?? "").clean
         if text.isEmpty { text = desc.isEmpty ? placeholder : desc }
         if text.isEmpty && role == "AXStaticText" { text = val }
-        if text.isEmpty && !entry && role != "AXWebArea" { return nil }
+        if text.isEmpty,["AXButton","AXPopUpButton","AXGroup"].contains(role),
+           let help=values[12] as? String,help.has(#"^(?:search|find)\b"#) {text=help.clean}
+        // Unnamed layout groups matter for ancestry but aren't actionable rows.
+        container?(role,text,values[1] as? String ?? "")
+        if text.isEmpty && !entry && !["AXWebArea","AXList","AXTable","AXOutline"].contains(role) { return nil }
         var names: CFArray?
         _ = AXUIElementCopyActionNames(e,&names)
-        let press = (names as? [String] ?? []).contains("AXPress")
+        let actions=names as? [String] ?? []
+        let press = actions.contains("AXPress")
         // Only the destination field needs enough characters to verify the
         // longest allowed draft. Keep ordinary discovery previews short.
-        let limit = entry && verificationField.map({ CFEqual(e,$0) }) == true ? 4096 : 520
-        return UIControl(id:id,role:role,label:String(text.prefix(260)),value:String(val.prefix(limit)),placeholder:placeholder,
+        let longRow=resultRow && !entry && ["AXGroup","AXRow","AXListItem","AXStaticText","AXCell"].contains(role)
+        let limit = longRow ? 8192 : (entry && verificationField.map({ CFEqual(e,$0) }) == true ? 4096 : 520)
+        let labelLimit=longRow ? limit : 260
+        var node=UIControl(id:id,role:role,label:String(text.prefix(labelLimit)),value:String(val.prefix(limit)),placeholder:placeholder,
                          rect:rect(e),focused:(values[6] as? Bool) == true,enabled:(values[7] as? Bool) != false,editable:entry,
-                         pressed:press,expanded:values[8] as? Bool == true,link:values[9] as? URL,menu:menu)
+                         pressed:press,expanded:values[8] as? Bool == true,link:values[9] as? URL,menu:menu,
+                         canConfirm:actions.contains("AXConfirm"),isNativeSearch:role == "AXSearchField" || values[1] as? String == "AXSearchField",
+                         truncated:val.count>limit || text.count>labelLimit)
+        if role=="AXMenuItem",!menu.isEmpty,values[7] as? Bool==true,
+           let char=value(e,kAXMenuItemCmdCharAttribute) as? String,!char.isEmpty,
+           let mods=value(e,kAXMenuItemCmdModifiersAttribute) as? Int {
+            node.shortcut=MenuEquivalent(key:char,modifiers:mods)
+        }
+        return node
     }
 
+    private func currentWindow() throws -> AXUIElement {
+        guard (value(app,kAXHiddenAttribute) as? Bool) != true else {throw DesktopProblem.hiddenWindow}
+        let focused=element(app,kAXFocusedWindowAttribute)
+        let main=element(app,kAXMainWindowAttribute)
+        let listed=value(app,kAXWindowsAttribute) as? [AXUIElement] ?? []
+        let windows=try WindowCandidate.distinct(listed,focused:focused,main:main) { handle in
+            !CFEqual(handle,app) && string(handle,kAXRoleAttribute)==kAXWindowRole
+        }
+        // Stage Manager can omit an app's main AX window from the on-screen
+        // list even though it is neither hidden nor minimized. Use geometry
+        // only to disambiguate a fallback when AX has no selected window.
+        let needsFallback=focused==nil && main==nil
+        let info=needsFallback ? CGWindowListCopyWindowInfo(.optionOnScreenOnly,kCGNullWindowID) as? [[String:Any]] : nil
+        let frames=(info ?? []).compactMap { item -> CGRect? in
+            guard item[kCGWindowOwnerPID as String] as? pid_t==pid,
+                  let bounds=item[kCGWindowBounds as String] as? [String:Any] else {return nil}
+            return CGRect(dictionaryRepresentation:bounds as CFDictionary)
+        }
+        let candidates=windows.map { window in
+            let r=rect(window)
+            let onScreen=frames.contains { abs($0.minX-r.minX)<=3 && abs($0.minY+r.maxY)<=3 &&
+                abs($0.width-r.width)<=3 && abs($0.height-r.height)<=3 }
+            var displays:UInt32=0
+            let bounds=CGRect(x:r.minX,y:-r.maxY,width:r.width,height:r.height)
+            let intersects=CGGetDisplaysWithRect(bounds,0,nil,&displays) == .success && displays>0
+            let available = !r.isEmpty && intersects && (!needsFallback || onScreen) && (value(window,kAXMinimizedAttribute) as? Bool) != true &&
+                (value(window,"AXHidden") as? Bool) != true
+            return WindowCandidate(focused:focused.map{CFEqual($0,window)}==true,main:main.map{CFEqual($0,window)}==true,
+                                   standard:string(window,kAXSubroleAttribute)=="AXStandardWindow",available:available)
+        }
+        return windows[try WindowCandidate.select(candidates)]
+    }
     func read(menu:[String] = []) async throws -> UISnapshot {
         try Task.checkCancellation()
-        guard let window = element(app,kAXFocusedWindowAttribute) ?? (value(app,kAXWindowsAttribute) as? [AXUIElement])?.first else { throw DesktopProblem.unavailable }
+        try session?.check()
+        let window=try currentWindow()
         let frame = rect(window)
         let focus = element(app,kAXFocusedUIElementAttribute)
         var list = [UIControl](), refs = [String:AXUIElement]()
-        var queue = [(window,"",0,ConversationScope.none)]
-        if let bar = element(app,kAXMenuBarAttribute) { queue.append((bar,"",0,.none)) }
+        var currentIdentities = [AXUIElement:String]()
+        var queue = [(window,"",0,ConversationScope.none,false,FormScope(),String?.none,Int?.none)]
+        if let bar = element(app,kAXMenuBarAttribute) { queue.append((bar,"",0,.none,false,FormScope(),nil,nil)) }
         var seen = Set<AXUIElement>()
+        var incompleteMenu=false
         var cursor = 0
         let begin = Date()
         while cursor < queue.count && cursor < 2600 && -begin.timeIntervalSinceNow < 2.4 {
             try Task.checkCancellation()
-            let (e,group,depth,scope) = queue[cursor]; cursor += 1
-            guard seen.insert(e).inserted, depth < 40 else { continue }
-            let id = String(cursor)
-            var node = describe(e,id:id,menu:group)
+            let (e,group,depth,scope,inSearch,form,parent,index) = queue[cursor]; cursor += 1
+            guard seen.insert(e).inserted else {continue}
+            if depth>=40 {
+                if !group.isEmpty {incompleteMenu=true}
+                continue
+            }
+            let id: String
+            if let previous = identities[e] {id=previous}
+            else {nextIdentity &+= 1;id=String(nextIdentity)}
+            currentIdentities[e]=id
+            var searchChildren = false,accessible=false
+            var childForm=form
+            let dataRow=parent != nil && (form.results==parent || form.collection==parent ||
+                (form.dialog != nil && form.results != nil && form.resultRow==parent))
+            var node = describe(e,id:id,menu:group,resultRow:dataRow) { role, label, subrole in
+                accessible=true
+                searchChildren = UIControl.searchChildren(role:role,label:label,inherited:inSearch)
+                childForm=form.children(role,label,id:id,subrole:subrole)
+            }
+            guard accessible else {continue}
             node?.scope = scope
+            node?.parentID=parent
+            node?.childIndex=index
+            node?.inSearchGroup = inSearch
+            node?.form=form
             if let focus, CFEqual(focus,e) {node?.focused = true}
+            let isMenu = node?.role == "AXMenuBarItem" || node?.role == "AXMenuItem" || !group.isEmpty
+            let kids = (!isMenu ? value(e,kAXVisibleChildrenAttribute) as? [AXUIElement] : nil) ?? value(e,kAXChildrenAttribute) as? [AXUIElement] ?? []
+            if isMenu && kids.count>1200 {incompleteMenu=true}
+            if node?.role == "AXMenuItem" {node?.submenu = !kids.isEmpty}
             if let node, !group.isEmpty || node.rect.isEmpty || node.rect.intersects(frame) || node.role == "AXMenuBarItem" {
                 list.append(node); refs[id] = e
             }
-            let kids = value(e,kAXVisibleChildrenAttribute) as? [AXUIElement] ?? value(e,kAXChildrenAttribute) as? [AXUIElement] ?? []
-            let submenu = node?.role == "AXMenuBarItem" ? node?.label ?? "" : group
-            if let wanted = menu.first, node?.role == "AXMenuBarItem", submenu != wanted { continue }
+            var submenu=group
+            if let node,node.role == "AXMenuBarItem" {
+                guard menu.first == "*" || menu.first == node.label else {continue}
+                submenu=node.label
+            } else if let node,node.submenu {submenu=group+" › "+node.label}
             let childScope = node.map { scope.children(role:$0.role,label:$0.label,expanded:$0.expanded) } ?? scope
-            if kids.count < 12000 { queue += kids.prefix(1200).map { ($0,submenu,depth+1,childScope) } }
+            if kids.count < 12000 {
+                for (offset,child) in kids.prefix(1200).enumerated() {
+                    queue.append((child,submenu,depth+1,childScope,searchChildren,childForm,id,offset))
+                }
+            }
+        }
+        // Resolve explicit editor-to-list relationships only within this
+        // window's tree. A nearby list is not evidence it belongs to a field.
+        for i in list.indices where list[i].role=="AXComboBox" && list[i].form.dialog != nil {
+            if let owner=refs[list[i].id],let link=linkedElement(owner) {
+                list[i].linkedList=currentIdentities[link]
+            }
         }
         latest = UUID().uuidString
         handles = refs
-        return UISnapshot(window:String(CFHash(window)),pid:pid,token:latest,frame:frame,controls:list,label:string(window,kAXTitleAttribute))
+        identities = currentIdentities
+        if cursor<queue.count,!menu.isEmpty,queue[cursor...].contains(where:{!$0.1.isEmpty}) {incompleteMenu=true}
+        return UISnapshot(window:String(CFHash(window)),pid:pid,token:latest,frame:frame,controls:list,
+                          label:string(window,kAXTitleAttribute),incompleteMenu:incompleteMenu)
     }
 
-    func perform(_ op:DesktopOperation,on state:UISnapshot) async throws {
+
+    private func validate(_ state:UISnapshot) throws {
         try Task.checkCancellation()
-        guard state.pid == pid, latest == state.token, let window = element(app,kAXFocusedWindowAttribute),
-              String(CFHash(window)) == state.window else { throw DesktopProblem.stale }
-        func target(_ node:UIControl) throws -> AXUIElement {
-            guard let e = handles[node.id], let fresh = describe(e,id:node.id,menu:node.menu),
-                  fresh.enabled,fresh.label == node.label,fresh.role == node.role else { throw DesktopProblem.stale }
-            return e
+        try session?.check()
+        guard state.pid==pid,latest==state.token,let window=try? currentWindow(),
+              String(CFHash(window))==state.window,rect(window)==state.frame,
+              string(window,kAXTitleAttribute)==state.label else {throw DesktopProblem.stale}
+    }
+    private func target(_ node:UIControl,in state:UISnapshot) throws -> AXUIElement {
+        guard state.controls.contains(node),let e=handles[node.id],
+              let fresh=describe(e,id:node.id,menu:node.menu),fresh.enabled,
+              fresh.label == node.label,fresh.role == node.role,
+              fresh.rect == node.rect,fresh.value==node.value,fresh.pressed==node.pressed,fresh.shortcut==node.shortcut,
+              !fresh.truncated || !node.editable else {throw DesktopProblem.stale}
+        if !node.menu.isEmpty {
+            if !canUseSearchMenu,state.controls.contains(where:{$0.role=="AXWebArea"}) {
+                throw OnebarError("This menu can bring the app forward. No command was pressed.")
+            }
+            var path=[String](),parent=element(e,kAXParentAttribute)
+            for _ in 0..<24 {
+                guard let p=parent else {break}
+                let role=string(p,kAXRoleAttribute)
+                if ["AXMenuBarItem","AXMenuItem"].contains(role) {
+                    guard (value(p,kAXEnabledAttribute) as? Bool) != false else {throw DesktopProblem.stale}
+                    path.insert(string(p,kAXTitleAttribute),at:0)
+                }
+                if role=="AXMenuBarItem" {break}
+                parent=element(p,kAXParentAttribute)
+            }
+            guard path.joined(separator:" › ") == node.menu,!node.submenu,
+                  (value(e,kAXChildrenAttribute) as? [AXUIElement] ?? []).isEmpty else {throw DesktopProblem.stale}
+        } else {
+            guard state.containsVisible(node) else {throw DesktopProblem.stale}
+            if let owner=element(e,kAXWindowAttribute),String(CFHash(owner)) != state.window {throw DesktopProblem.stale}
         }
+        return e
+    }
+    private func press(_ element:AXUIElement,_ action:String,in state:UISnapshot) throws {
+        try validate(state)
+        latest=""
+        guard AXUIElementPerformAction(element,action as CFString) == .success else {throw DesktopProblem.unverified}
+    }
+    func perform(_ op:DesktopOperation,on state:UISnapshot) async throws {
+        try validate(state)
+        let previous=previousSearch
+        previousSearch=nil
         switch op {
         case .click(let node):
-            let e = try target(node)
-            guard node.rect.isEmpty || rect(e) == node.rect else {throw DesktopProblem.stale}
-            if AXUIElementPerformAction(e,kAXPressAction as CFString) != .success {
-                // Some list options have no press action. Recheck both the
-                // frame and the hit element (or its exact containing row).
-                let row = node.role == "AXRow" && Grounding.conversation(node)?.visible == true
-                guard node.role == "AXStaticText" || row, !node.rect.isEmpty, rect(e) == node.rect,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw DesktopProblem.unavailable }
-                let point = CGPoint(x:node.rect.midX,y:-node.rect.midY)
-                var hit: AXUIElement?
-                guard AXUIElementCopyElementAtPosition(app,Float(point.x),Float(point.y),&hit) == .success, let hit else {
-                    throw DesktopProblem.stale
-                }
-                if row {
-                    var ancestor = hit
-                    for _ in 0..<6 where !CFEqual(ancestor,e) {
-                        guard !["AXButton","AXLink","AXCheckBox","AXPopUpButton"].contains(string(ancestor,kAXRoleAttribute)),
-                              let parent = element(ancestor,kAXParentAttribute) else { throw DesktopProblem.stale }
-                        ancestor = parent
-                    }
-                    guard CFEqual(ancestor,e) else { throw DesktopProblem.stale }
-                } else if !CFEqual(hit,e) && string(hit,kAXValueAttribute).norm != node.key { throw DesktopProblem.stale }
-                for type in [CGEventType.leftMouseDown,.leftMouseUp] {
-                    CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:point,mouseButton:.left)?.postToPid(pid)
-                }
-            }
-        case .completionLetter(let node,let letter):
-            let e = try target(node)
-            guard node.role == "AXComboBox", node.focused, letter.has(#"^[a-z]$"#),
-                  let fresh = describe(e,id:node.id,menu:""), fresh.value == node.value,
-                  let focus = element(app,kAXFocusedUIElementAttribute),CFEqual(focus,e) else { throw DesktopProblem.stale }
-            try postText(letter,to:e)
+            guard node.pressed else {throw DesktopProblem.unavailable}
+            let e=try target(node,in:state)
+            let source=CompletedSearch(state,launcher:node)
+            try press(e,kAXPressAction,in:state)
+            previousSearch=source
         case .type(let node,let text):
-            let e = try target(node)
-            guard node.editable, let fresh = describe(e,id:node.id,menu:""), fresh.isBlank else { throw DesktopProblem.occupied }
-            verificationField = e
-            if element(app,kAXFocusedUIElementAttribute).map({CFEqual($0,e)}) != true {
-                _ = AXUIElementSetAttributeValue(e,kAXFocusedAttribute as CFString,kCFBooleanTrue)
-            }
-            // Live completion controls may acknowledge AXValue and discard it on the next render.
-            if node.role == "AXComboBox" || node.label.has(#"\b(search|filter|find)\b"#) ||
-                AXUIElementSetAttributeValue(e,kAXValueAttribute as CFString,text as CFString) != .success {
-                try postText(text,to:e)
-            }
-        case .key(let chord):
-            let keys: [String:(CGKeyCode,CGEventFlags)] = ["escape":(53,[]),"cmd+k":(40,.maskCommand),"cmd+f":(3,.maskCommand),"down":(125,[])]
-            guard let (code,flags) = keys[chord] else { throw DesktopProblem.unavailable }
-            for down in [true,false] {
-                let k = CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:down)
-                k?.flags = flags; k?.postToPid(pid)
-            }
+            guard node.editable,node.isBlank,!node.truncated else {throw DesktopProblem.occupied}
+            try write(text,to:node,in:state)
+        case .refineSearch(let node,let proof,let text):
+            guard previous==proof,proof.canReplace(node,in:state),let field=handles[node.id],
+                  (value(field,kAXFocusedAttribute) as? Bool)==true,
+                  string(field,kAXValueAttribute)==proof.term else {throw DesktopProblem.occupied}
+            if let focus=element(app,kAXFocusedUIElementAttribute),!CFEqual(focus,field) {throw DesktopProblem.stale}
+            try write(text,to:node,in:state)
+        case .completionLetter(let node,let letter):
+            guard node.role=="AXComboBox",node.focused,letter.has(#"^[a-z]$"#),node.value.clean.has(#"^[a-z]{0,5}$"#) else {throw DesktopProblem.stale}
+            try write(node.value.clean+letter,to:node,in:state)
         }
-        latest = ""
     }
-
-    /// A user's existing global shortcut, only while their configured launcher is
-    /// in front and its empty command field has focus. Never issue Return to a launcher.
-    func revealHistory(_ chord:String,in state:UISnapshot) throws {
-        let letters = Dictionary(uniqueKeysWithValues:zip("abcdefghijklmnopqrstuvwxyz",
-            [kVK_ANSI_A,kVK_ANSI_B,kVK_ANSI_C,kVK_ANSI_D,kVK_ANSI_E,kVK_ANSI_F,kVK_ANSI_G,kVK_ANSI_H,kVK_ANSI_I,
-             kVK_ANSI_J,kVK_ANSI_K,kVK_ANSI_L,kVK_ANSI_M,kVK_ANSI_N,kVK_ANSI_O,kVK_ANSI_P,kVK_ANSI_Q,kVK_ANSI_R,
-             kVK_ANSI_S,kVK_ANSI_T,kVK_ANSI_U,kVK_ANSI_V,kVK_ANSI_W,kVK_ANSI_X,kVK_ANSI_Y,kVK_ANSI_Z]))
-        guard AXIsProcessTrusted(),CGPreflightPostEventAccess(),chord.has(#"^⌥[a-z]$"#),
-              let letter = chord.lowercased().last,let code = letters[letter],
-              latest == state.token,state.pid == pid,let window = element(app,kAXFocusedWindowAttribute),
-              String(CFHash(window)) == state.window,NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              let input = state.inputs.first(where: { $0.focused && $0.isBlank && $0.label.has(#"\b(search|commands?)\b"#) }),
-              let e = handles[input.id], let focus = element(app,kAXFocusedUIElementAttribute),CFEqual(e,focus),
-              let fresh = describe(e,id:input.id,menu:""),fresh.isBlank,fresh.focused,
-              fresh.label == input.label else {throw DesktopProblem.stale}
-        try Task.checkCancellation()
-        for down in [true,false] {
-            let event = CGEvent(keyboardEventSource:nil,virtualKey:CGKeyCode(code),keyDown:down)
-            event?.flags = .maskAlternate
-            event?.post(tap:.cghidEventTap)
+    private func write(_ text:String,to node:UIControl,in state:UISnapshot) throws {
+        guard Grounding.transferable(text),!Privacy.sensitive(text) else {throw DesktopProblem.occupied}
+        let e=try target(node,in:state)
+        var settable=DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(e,kAXValueAttribute as CFString,&settable) == .success,settable.boolValue else {throw DesktopProblem.unavailable}
+        liveFilter=nil
+        // A linked picker such as a recipient field isn't a search palette.
+        if node.linkedList != nil, node.form.dialog != nil, node.role=="AXComboBox",
+           node.form.search == nil, node.label.has(#"^search\b"#) {
+            guard state.linkedFilter(value:"")==node,let session,session.foreground != pid,
+                  let list=linkedElement(e),let linked=node.linkedList,let ref=handles[linked],CFEqual(ref,list),
+                  value(e,kAXValueAttribute) as? String == "", !Grounding.restricted(text) else {throw DesktopProblem.stale}
+            liveFilter=(e,list,text)
         }
-        latest = ""
+        try validate(state)
+        latest=""
+        verificationField=e
+        guard AXUIElementSetAttributeValue(e,kAXValueAttribute as CFString,text as CFString) == .success else {throw DesktopProblem.unverified}
     }
-
-    private func postText(_ text:String,to elementRef:AXUIElement) throws {
-        // Split on scalar boundaries so event payloads never split a supplementary character.
-        var buffer = [UInt16]()
-        func flush() throws {
-            guard !buffer.isEmpty else { return }
-            try Task.checkCancellation()
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                  let focus = element(app,kAXFocusedUIElementAttribute),CFEqual(focus,elementRef),
-                  let down = CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:true),
-                  let up = CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:false) else { throw DesktopProblem.stale }
-            down.flags = []; up.flags = []
-            down.keyboardSetUnicodeString(stringLength:buffer.count,unicodeString:buffer)
-            down.postToPid(pid); up.postToPid(pid)
-            buffer.removeAll(keepingCapacity:true)
-        }
-        for scalar in text.unicodeScalars {
-            if buffer.count >= 17 {try flush()}
-            buffer.append(contentsOf:scalar.utf16)
-        }
-        try flush()
+    private func linkedElement(_ element:AXUIElement) -> AXUIElement? {
+        guard let linked=value(element,kAXLinkedUIElementsAttribute) as? [AXUIElement],linked.count==1 else {return nil}
+        return linked.first
+    }
+    func restoreFilter(_ field:UIControl,query:String,on state:UISnapshot) async throws {
+        defer {liveFilter=nil}
+        try validate(state)
+        guard let written=liveFilter,written.query==query,let session,session.foreground != pid,
+              state.linkedFilter(value:query)==field else {throw DesktopProblem.stale}
+        let current=try target(field,in:state)
+        guard CFEqual(written.field,current),let list=linkedElement(current),CFEqual(list,written.list),
+              value(current,kAXValueAttribute) as? String == query else {throw DesktopProblem.stale}
+        try session.check()
+        latest=""
+        guard AXUIElementSetAttributeValue(current,kAXValueAttribute as CFString,"" as CFString) == .success
+        else {throw DesktopProblem.unverified}
+    }
+    func submit(_ action:Submission,on state:UISnapshot) async throws {
+        try validate(state)
+        guard action.valid(in:state) else {throw DesktopProblem.stale}
+        let button=try action.button.map {try target($0,in:state)}
+        let field=try target(action.field,in:state)
+        guard string(field,kAXValueAttribute).clean==action.text.clean else {throw DesktopProblem.stale}
+        if action.field.focused,let focus=element(app,kAXFocusedUIElementAttribute),!CFEqual(focus,field) {throw DesktopProblem.stale}
+        if let button {try press(button,kAXPressAction,in:state)}
+        else if action.purpose == .search && action.field.canConfirm {try press(field,kAXConfirmAction,in:state)}
+        else {throw DesktopProblem.unavailable}
     }
 }

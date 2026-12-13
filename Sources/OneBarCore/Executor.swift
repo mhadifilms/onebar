@@ -71,14 +71,23 @@ enum Grounding {
         !text.clean.isEmpty && text.utf8.count <= 4000 &&
         text.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) && $0.value != 0x2028 && $0.value != 0x2029 }
     }
+    // Apply the same exclusions to the requested action, every ancestor
+    // menu, and the control itself. A blocked action cannot fall through to
+    // a similarly named button or to a generic search.
+    private static let restrictedActions=try! NSRegularExpression(pattern:#"^https?://|@.*\.|\b(clear|delete|erase|pay|transfer|send|submit|quit|terminate|publish|post|share|invite|call|remove|move to trash|empty trash|purchase|buy|log out|sign out|install|uninstall|agree|allow|disconnect|stop|cancel|overwrite|format|discard|confirm|save|accept|download|execute|run|scripts?|macros?|automations?|shell|terminal|evaluate|debug|deploy|push|commit|checkout|sign in|log in|block|revoke|permanently|purge|destroy|drop database|grant|authorize|permissions|restore|revert|flatten|wipe|hide|close|force|reset|unlock|approve|create account|unsubscribe|subscribe|disable|enable|restart|shut down|export|record|start huddle|leave|merge|upload|trash|forward|reply|paste|open link|unfollow|follow|report|flag|mute|unmute|connect|join|archive|request|new account|order now|check out|withdraw|sync now)\b"#,options:.caseInsensitive)
+    static func restricted(_ phrase:String) -> Bool {
+        restrictedActions.firstMatch(in:phrase,range:NSRange(phrase.startIndex...,in:phrase)) != nil
+    }
     static func canOffer(_ n: UIControl) -> Bool {
-        guard n.scope == .none, n.actionable, !n.label.isEmpty, n.label.count < 90, n.role != "AXMenuBarItem",
-              !n.editable, !Privacy.sensitive(n.label), !n.label.has(#"^https?://|@.*\.|\b(clear|delete|erase|pay|transfer|send|submit|quit|terminate|publish|post|share|invite|call|remove|move to trash|empty trash|purchase|buy|log out|sign out|install|uninstall|agree|allow|disconnect|stop|cancel|overwrite|format|discard|confirm|save|accept|download|execute|run script|hide|close|force|reset|unlock|approve|create account|unsubscribe|subscribe|disable|enable|restart|shut down|export|record|start huddle|leave|merge|upload|trash|forward|reply|paste|open link|unfollow|follow|report|flag|mute|unmute|connect|join|archive|request|new account|order now|check out|withdraw|sync now)\b"#)
+        guard n.pressed,(n.menu.isEmpty || !restricted(n.menu)),
+              n.scope == .none, !n.submenu, !n.truncated, n.form.task == nil, n.form.search == nil, n.form.results == nil, n.form.suggestions == nil, n.actionable, !n.label.isEmpty, n.label.count < 90, n.role != "AXMenuBarItem",
+              !n.editable, !Privacy.sensitive(n.label), !restricted(n.label)
         else { return false }
         return true
     }
 
     static func rank(_ prompt:String, from nodes:[UIControl], frame:CGRect, maximum:Int = 6) -> [RankedControl] {
+        guard !restricted(prompt) else {return []}
         let term = prompt.norm
         let words = term.words.filter { !["open","click","press","select","the","a","button","menu"].contains($0) }
         if term.isEmpty {
@@ -86,19 +95,39 @@ enum Grounding {
             return Array(nodes.filter { seen.insert($0.key).inserted }.prefix(maximum)).map { RankedControl(node:$0,score:20,model:0) }
         }
         var pool = [(Int,UIControl,Int)]()
+        let alternatives:[String:[String]] = [
+            "play on repeat":["loop","loop playback","repeat"], "repeat playback":["loop","loop playback"],
+            "preferences":["settings"], "settings":["preferences"], "full screen":["enter full screen"],
+            "fit to screen":["zoom to fit","fit in window","fit to window"]
+        ]
         for (i,node) in nodes.enumerated() where node.enabled {
             let key = node.key
             guard !key.isEmpty else { continue }
             var score = 0
-            if key == term { score = 115 }
+            if !node.menu.isEmpty && term.hasSuffix(" "+key) &&
+                (" "+node.menu.norm+" "+key).hasSuffix(" "+term) { score = 120 }
+            else if key == term { score = 115 }
             else if key.hasPrefix(term) { score = 90 }
+            else if alternatives[term]?.contains(key)==true {score=85}
             else if key.contains(term) { score = 75 }
             else if !words.isEmpty {
                 let hits = words.filter { key.contains($0) }.count
                 score = hits*60/words.count
+                if hits == 0,words.count==1,let word=words.first,(4...28).contains(word.count),
+                   key.split(separator:" ").contains(where:{ (part:Substring) in
+                       part.first == word.first && abs(part.count-word.count)<=1 && String(part).edits(to:word,limit:1)<=1
+                   }) {
+                    score=56
+                }
                 if score == 0 && term.count > 3 && abs(key.utf8.count - term.utf8.count) < 3 && key.edits(to:term) <= 2 { score = 54 }
             }
             pool.append((i,node,score))
+        }
+        // Exact controls never need inference. Preserve ties for the user,
+        // including equal leaf names under different menu paths.
+        let exact=pool.filter{$0.2>=115}
+        if !exact.isEmpty {
+            return exact.sorted{$0.2>$1.2}.prefix(maximum).map{RankedControl(node:$0.1,score:$0.2,model:0)}
         }
         pool.sort { a,b in a.2 == b.2 ? a.0 < b.0 : a.2 > b.2 }
         let shortlist = Array(pool.prefix(48))
@@ -120,10 +149,7 @@ enum Grounding {
         for pattern in patterns {
             let options = pool.filter { $0.label.has(pattern) }
             if options.count == 1 { return options[0] }
-            if options.count > 1 {
-                let ranked = rank(options[0].label, from:options,frame:state.frame)
-                return ranked.first?.node
-            }
+            if options.count > 1 { return nil }
         }
         return nil
     }
@@ -153,6 +179,9 @@ enum Execution {
     case handoff(String, String?)
     case choose([UIControl],String)
     case directory([DirectoryChoice])
+    case matches([AppHit],String)
+    case files([FileHit],String)
+    case contactSheet(ContactSheet)
 }
 
 /// Shared verb-level recipes. No bundle identifiers, private URL schemes, or vendor APIs.
@@ -161,20 +190,29 @@ final class Executor {
     let app: DesktopApp
     let driver: UITransport
     let expectedPID:pid_t
-    var requireForeground = true
-    init(app: DesktopApp, driver:UITransport, pid:pid_t) { self.app=app; self.driver=driver; expectedPID=pid }
+    private let session:RunningTarget?
+    private var window:String?
+    init(app:DesktopApp,driver:UITransport,pid:pid_t,session:RunningTarget? = nil) {
+        self.app=app;self.driver=driver;expectedPID=pid;self.session=session
+    }
 
     static func connect(_ app:DesktopApp) async throws -> Executor {
-        let pid = try await Desktop.activate(app)
-        let driver = try await Desktop.transport(app,pid:pid)
-        return Executor(app:app,driver:driver,pid:pid)
+        let target=try await RunningTarget(app)
+        let driver=try await Desktop.transport(app,pid:target.pid,session:target)
+        let executor=Executor(app:app,driver:driver,pid:target.pid,session:target)
+        let state=try await driver.read(menu:[])
+        try executor.bind(state)
+        return executor
+    }
+    private func bind(_ state:UISnapshot) throws {
+        try Task.checkCancellation()
+        try session?.check()
+        guard state.pid==expectedPID,!state.window.isEmpty,window == nil || window==state.window else {throw DesktopProblem.stale}
+        window=state.window
     }
     private func check() async throws {
         try Task.checkCancellation()
-        if requireForeground {
-            let foreground = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
-            guard foreground == expectedPID else { throw OnebarError("Focus moved to another app. Stopped.") }
-        }
+        try session?.check()
     }
     func observe(attempts: Int = 4, waitFor: ((UISnapshot)->Bool)? = nil) async throws -> UISnapshot {
         var seen:UISnapshot?
@@ -184,10 +222,11 @@ final class Executor {
             try Task.checkCancellation()
             do {
                 let frame = try await driver.read(menu:[])
-                guard frame.pid == expectedPID else { throw DesktopProblem.stale }
+                try bind(frame)
                 seen = frame
                 if waitFor?(frame) ?? !frame.controls.isEmpty { return frame }
-            } catch { failure = error }
+            } catch let e as OnebarError where e == DesktopProblem.stale || e == DesktopProblem.focusChanged {throw e}
+            catch { failure = error }
         }
         try Task.checkCancellation()
         if let seen { return seen }
@@ -195,6 +234,7 @@ final class Executor {
     }
     private func advance(_ op:DesktopOperation, _ state:UISnapshot, until:((UISnapshot)->Bool)? = nil) async throws -> UISnapshot {
         try await check()
+        try bind(state)
         try await driver.perform(op,on:state)
         try await Task.sleep(nanoseconds:100_000_000)
         try await check()
@@ -216,54 +256,94 @@ final class Executor {
         return allowSole && plausible.count == 1 ? plausible[0] : nil
     }
 
-    func run(_ request:UIRequest) async throws -> Execution {
-        let first = try await observe(attempts:7) { $0.controls.contains { $0.actionable && $0.role != "AXMenuBarItem" } }
+    func run(_ request:UIRequest,confirmedTask:Bool = false) async throws -> Execution {
+        let first = try await observe(attempts:7) { s in
+            if case .search = request {return !s.controls.isEmpty}
+            if case .browse = request {return !s.controls.isEmpty}
+            return s.controls.contains { $0.actionable && $0.role != "AXMenuBarItem" }
+        }
         try await check()
         switch request {
         case .inspect,.choose:
             let query:String
             if case .choose(let name) = request { query = name } else { query = "" }
-            var choices = first.controls.filter(Grounding.canOffer)
-            var ranks = Grounding.rank(query,from:choices,frame:first.frame)
-            // Read menus only on explicit execution. Quiet suggestions never open menus in the background.
-            if !query.isEmpty, (ranks.first?.score ?? 0) < 67 {
-                let menus = first.controls.filter { $0.role == "AXMenuBarItem" && !$0.label.isEmpty && $0.label != "Apple" }
-                let scan = menus.sorted { a,b in
-                    let order = ["File","Edit","View","Window"]
-                    return (order.firstIndex(of:a.label) ?? 8) < (order.firstIndex(of:b.label) ?? 8)
+            if let key=MenuEquivalent(query) {
+                let menus=try await driver.read(menu:["*"])
+                try bind(menus)
+                guard WindowIdentity(first).matches(menus),var leaf=menus.menuItem(key) else {
+                    return .handoff("No single available menu command for \(key.display) in \(app.name).",nil)
                 }
-                for menu in scan.prefix(6) {
-                    try await check()
-                    guard let view = try? await driver.read(menu:[menu.label]) else { continue }
-                    let available = view.controls.filter { $0.role == "AXMenuItem" && Grounding.canOffer($0) }.map { node -> UIControl in
-                        var node = node; node.menu = menu.label; return node
-                    }
-                    if available.contains(where:{$0.key == query.norm}) { choices = available+choices; break }
-                    choices += available
-                }
-                ranks = Grounding.rank(query,from:choices,frame:first.frame)
+                leaf.origin=WindowIdentity(menus)
+                leaf.matchedKey=true
+                return .choose([leaf],query)
             }
-            var seen = Set<String>()
-            let options = ranks.filter { ($0.score > 9 || query.isEmpty) && seen.insert($0.node.key).inserted }.map(\.node)
+            guard !MenuEquivalent.looksLike(query) else {return .handoff("Use a named menu action or a Command shortcut.",nil)}
+            guard !Grounding.restricted(query) else {return .handoff("Review this action directly in the app.",nil)}
+            var choices = first.controls.filter{ first.containsVisible($0) && Grounding.canOffer($0) }
+            var ranks = Grounding.rank(query,from:choices,frame:first.frame)
+            // Enumerate existing AX menu descendants without displaying a menu.
+            if !query.isEmpty, (ranks.first?.score ?? 0)<110,
+               let menus=try? await driver.read(menu:["*"]) {
+                try bind(menus)
+                let leaves=menus.controls.filter { $0.role == "AXMenuItem" && !$0.menu.isEmpty && $0.pressed && Grounding.canOffer($0) }
+                choices += leaves
+                ranks=Grounding.rank(query,from:choices,frame:first.frame)
+            }
+            var seen=Set<String>()
+            let options=ranks.filter { (query.isEmpty || $0.score>24) && seen.insert($0.node.menu+"|"+$0.node.key).inserted }.map { row in
+                var node=row.node
+                node.origin=WindowIdentity(first)
+                return node
+            }
             guard !options.isEmpty else { return .handoff("No matching controls in \(app.name).", nil) }
             return .choose(options,query)
         case .message(let person,let body): return try await message(person,body:body,start:first)
         case .ask(let feature,let prompt): return try await ask(prompt,feature:feature,start:first)
-        case .add(let kind,let text): return try await add(text,kind:kind,start:first)
+        case .add(let kind,let text):
+            if confirmedTask && kind == "task" {return try await createTask(text,start:first)}
+            return try await add(text,kind:kind,start:first)
         case .search(let term): return try await search(term,start:first)
-        case .history(let phrase): return try await olderHistory(phrase,start:first)
+        case .browse(let view): return try await browse(view,start:first)
         }
     }
-    func pick(_ choice:UIControl) async throws -> Execution {
+    private func verifiedControl(_ choice:UIControl) async throws -> (UISnapshot,UIControl) {
         try await check()
         guard Grounding.canOffer(choice) else { throw DesktopProblem.unavailable }
-        let state = try await driver.read(menu:choice.menu.isEmpty ? [] : [choice.menu])
-        let same = state.controls.filter { $0.role == choice.role && $0.label == choice.label && Grounding.canOffer($0) }
-        let intended = same.count == 1 ? same.first : same.first { $0.id == choice.id && $0.rect == choice.rect }
-        guard let intended else { throw DesktopProblem.stale }
+        let root=choice.menu.components(separatedBy:" › ").first ?? ""
+        let state=try await driver.read(menu:choice.matchedKey ? ["*"] : root.isEmpty ? [] : [root])
+        try bind(state)
+        guard choice.origin?.matches(state) != false else {throw DesktopProblem.stale}
+        let same=state.controls.filter { $0.role==choice.role && $0.label==choice.label && $0.menu==choice.menu && Grounding.canOffer($0) }
+        guard same.count==1,let intended=same.first, intended.rect==choice.rect,
+              intended.value==choice.value,intended.enabled,intended.pressed,
+              intended.shortcut==choice.shortcut else {throw DesktopProblem.stale}
+        if choice.matchedKey {
+            guard let key=choice.shortcut,state.menuItem(key)==intended else {throw DesktopProblem.stale}
+        }
         try await check()
+        return (state,intended)
+    }
+    func pick(_ choice:UIControl) async throws -> Execution {
+        let (state,intended)=try await verifiedControl(choice)
         try await driver.perform(.click(intended),on:state)
-        return .opened
+        try await check()
+        return .prepared("Pressed \(intended.label) in \(app.name)")
+    }
+
+    private func browse(_ view:AppCollection,start:UISnapshot) async throws -> Execution {
+        var state=start
+        if var tab=start.taskNavigation(view) {
+            tab.origin=WindowIdentity(start)
+            let (fresh,target)=try await verifiedControl(tab)
+            guard fresh.taskNavigation(view)==target else {throw DesktopProblem.stale}
+            state=try await advance(.click(target),fresh) { current in
+                current.collectionRows(view)?.isEmpty==false
+            }
+        }
+        guard let rows=state.collectionRows(view),!rows.isEmpty else {
+            return .handoff("\(app.name) didn’t expose a readable \(view.rawValue) list. Try a topic instead.",nil)
+        }
+        return .matches(rows,"\(view.rawValue) · \(app.name) · \(rows.count) accessible")
     }
 
     private func enter(_ text:String,in node:UIControl,at state:UISnapshot) async throws -> Execution {
@@ -271,7 +351,10 @@ final class Executor {
         guard node.isBlank else { throw DesktopProblem.occupied }
         let after = try await advance(.type(node,text),state) { s in s.window == state.window && Self.verifiedInput(s,text:text,expected:node) }
         guard after.window == state.window,Self.verifiedInput(after,text:text,expected:node) else { return .handoff("Check the field in \(app.name). It may already contain the draft.",nil) }
-        return .prepared("Ready in \(app.name)")
+        try await Task.sleep(nanoseconds:85_000_000)
+        let verified=try await observe(attempts:1)
+        guard verified.window==state.window,Self.verifiedInput(verified,text:text,expected:node) else {return .handoff("The app didn’t keep the draft. Check \(app.name).",nil)}
+        return .prepared("Draft ready in \(app.name) · Not submitted")
     }
     static func verifiedInput(_ s:UISnapshot,text:String,expected:UIControl) -> Bool {
         let requested = text.clean
@@ -662,43 +745,249 @@ final class Executor {
         return try await enter(body,in:editor,at:state)
     }
 
-    private func search(_ query:String,start:UISnapshot) async throws -> Execution {
-        let names = [#"^(?:search|find|filter|jump to|look up)\b"#,#"\b(?:search|filter)\b"#]
-        var state = start
-        if Self.editor(state,names) == nil,let button = Self.primary(state,names) {
-            state = try await advance(.click(button),state) { Self.editor($0,names) != nil }
-        }
-        guard let field = Self.editor(state,names),field.isBlank else { return .handoff("Choose an empty search field.",query) }
-        return try await enter(query,in:field,at:state)
+
+    /// Check the exact value twice. A web-backed field can report the value
+    /// immediately and discard it as soon as its next render runs.
+    private func fill(_ text:String,field:UIControl,state:UISnapshot,previous:CompletedSearch?=nil) async throws -> (UISnapshot,UIControl) {
+        guard state.containsVisible(field),Grounding.transferable(text),!Privacy.sensitive(text) else {throw DesktopProblem.occupied}
+        let op:DesktopOperation
+        if field.isBlank {op = .type(field,text)}
+        else if let previous,previous.canReplace(field,in:state) {op = .refineSearch(field,previous,text)}
+        else {throw DesktopProblem.occupied}
+        let read=try await advance(op,state) { $0.stableField(field,value:text) != nil }
+        guard let written=read.stableField(field,value:text) else {throw DesktopProblem.unverified}
+        try await Task.sleep(nanoseconds:100_000_000)
+        let final=try await observe(attempts:1)
+        guard let verified=final.stableField(written,value:text),
+              verified.id==written.id,verified.rect==written.rect,verified.form==written.form,
+              !written.focused || verified.focused else {throw DesktopProblem.unverified}
+        return (final,verified)
     }
 
-    private func olderHistory(_ phrase:String,start:UISnapshot) async throws -> Execution {
-        var state = start
-        let visible = { (s:UISnapshot) in
-            let history = s.has(#"^(?:search |filter )?clipboard history\b"#)
-            return history && s.inputs.contains { input in
-                input.label.has(#"\b(search|filter|find)\b"#) && !input.label.has(#"\b(commands?|apps?|applications?)\b"#)
-            }
+    private func once(_ submission:Submission,in state:UISnapshot,
+                      evidence:@escaping (UISnapshot)->Execution?) async throws -> Execution {
+        try await check()
+        let next=try await observe(attempts:1)
+        if let complete=evidence(next) {return complete}
+        guard next.label==state.label,next.frame==state.frame,submission.valid(in:next) else {throw DesktopProblem.stale}
+        try await check()
+        try Task.checkCancellation()
+        do {
+            try await driver.submit(submission,on:next)
+            let final=try await observe(attempts:7,waitFor:{evidence($0) != nil})
+            if let result=evidence(final) {return result}
+        } catch is CancellationError {throw CancellationError()} catch {
+            // Dispatch may have succeeded before the transport disconnected.
         }
-        let manager = UserDefaults.standard.string(forKey:"historyApplication")
-        let keys = UserDefaults.standard.string(forKey:"olderShortcut")
-        if !visible(state) {
-            if let direct = driver as? NativeAccessibility,let keys, manager == app.bundleID {
-                try await check()
-                try direct.revealHistory(keys,in:state)
-                state = try await observe(attempts:5,waitFor:visible)
-            } else if let button = Self.primary(state,[#"^clipboard history$"#]) {
-                state = try await advance(.click(button),state,until:visible)
+        let name=submission.purpose == .task ? "task" : "search"
+        return .handoff("Couldn’t verify the \(name) in \(app.name). Check it before trying again.",nil)
+    }
+
+    // When an app hides its main window behind a search dialog, a reviewed
+    // create action can still open a blank form. The title is never entered
+    // here. Narrowing the command list uses only a fixed label.
+    private func taskCommand(_ start:UISnapshot) async throws -> (UISnapshot,UIControl)? {
+        guard !driver.canUseSearchMenu,let field=start.linkedFilter(value:""),
+              let option=start.newTaskOption(filter:"") else {return nil}
+        var state=try await observe(attempts:1)
+        guard state.linkedFilter(value:"")==field,state.newTaskOption(filter:"")==option,
+              WindowIdentity(start).matches(state),start.frame==state.frame else {throw DesktopProblem.stale}
+        func visible(_ item:UIControl,in snapshot:UISnapshot) -> Bool {
+            item.rect.height>=12 && item.rect.width>=24 && snapshot.containsVisible(item)
+        }
+        if visible(option,in:state) {return (state,option)}
+        let command="add task"
+        try await check()
+        try await driver.perform(.type(field,command),on:state)
+        var last:UIControl?
+        for _ in 0..<6 {
+            try await Task.sleep(nanoseconds:130_000_000)
+            state=try await observe(attempts:1)
+            guard WindowIdentity(start).matches(state),state.frame==start.frame,
+                  let live=state.linkedFilter(value:command),field.id==live.id,field.linkedList==live.linkedList,
+                  field.form.dialog==live.form.dialog else {throw DesktopProblem.stale}
+            if let item=state.newTaskOption(filter:command),item.label==option.label,visible(item,in:state) {
+                if last==item {return (state,item)}
+                last=item
+            } else {last=nil}
+        }
+        if let current=state.linkedFilter(value:command) {
+            try await driver.restoreFilter(current,query:command,on:state)
+        }
+        return nil
+    }
+
+    private func createTask(_ title:String,start:UISnapshot) async throws -> Execution {
+        guard title.utf8.count<=500,Grounding.transferable(title),!Privacy.sensitive(title) else {throw DesktopProblem.occupied}
+        func editors(_ s:UISnapshot) -> [UIControl] {
+            s.inputs.filter { $0.isTaskName && $0.form.task != nil && s.containsVisible($0) }
+        }
+        func listed(_ s:UISnapshot) -> Bool {
+            s.controls.contains { !$0.editable && $0.form.task==nil && s.containsVisible($0) &&
+                ["AXStaticText","AXRow","AXCell","AXCheckBox","AXListItem"].contains($0.role) &&
+                !$0.truncated && $0.label.clean == title.clean }
+        }
+        guard !listed(start) else {return .handoff("That task is already visible in \(app.name). Nothing was added.",nil)}
+        var state=start
+        if editors(start).isEmpty {
+            let button:UIControl
+            if let launcher=start.taskLauncher {
+                let fresh=try await observe(attempts:1)
+                guard WindowIdentity(start).matches(fresh),fresh.taskLauncher==launcher,!listed(fresh) else {throw DesktopProblem.stale}
+                state=fresh;button=launcher
+            } else if let command=try await taskCommand(start) {
+                (state,button)=command
             } else {
-                return .handoff("Open clipboard history in \(app.name).",phrase)
+                return .handoff("Couldn’t identify a new task form in \(app.name).",title)
+            }
+            state=try await advance(.click(button),state){!editors($0).isEmpty}
+        }
+        let fields=editors(state)
+        guard fields.count == 1,let editor=fields.first,editor.isBlank,!listed(state),
+              !state.inputs.contains(where:{$0.form.task==editor.form.task && !$0.isBlank}) else {throw DesktopProblem.occupied}
+        let (after,box)=try await fill(title,field:editor,state:state)
+        guard !listed(after),let submit=Submission.make(.task,field:box,text:title,in:after) else {
+            return .handoff("Task draft filled. I couldn’t verify a single Add Task button in \(app.name).",nil)
+        }
+        func acknowledged(_ s:UISnapshot) -> Bool {
+            s.controls.contains { !$0.editable && s.containsVisible($0) && $0.form.task == nil &&
+                ["AXStaticText","AXStatusItem","AXHeading"].contains($0.role) &&
+                ["task added","task created","task successfully added","task successfully created"].contains($0.key) }
+        }
+        let previouslyAcknowledged=acknowledged(start) || acknowledged(after)
+        return try await once(submit,in:after) { final in
+            guard editors(final).allSatisfy(\.isBlank),
+                  listed(final) || (!previouslyAcknowledged && acknowledged(final)) else {return nil}
+            return .prepared("Task added in \(self.app.name)")
+        }
+    }
+
+    /// Some search palettes offer both data and destructive commands. Only
+    /// filter their linked list. No command, option or submit gets pressed.
+    private func filter(_ query:String,field:UIControl,state:UISnapshot) async throws -> Execution {
+        guard !driver.canUseSearchMenu,field.value.isEmpty,query.count<=90,
+              query.has(#"^[\p{L}\p{N}][\p{L}\p{N} ]*$"#),query.words.count<=10,!Grounding.restricted(query)
+        else {return .handoff("This search needs a plain topic and a background window.",nil)}
+        let fresh=try await observe(attempts:1)
+        guard fresh.frame==state.frame,fresh.label==state.label,fresh.linkedFilter(value:"")==field else {throw DesktopProblem.stale}
+        let old=Set(fresh.linkedMatches(query,field:field).map(\.text))
+        try await check()
+        try await driver.perform(.type(field,query),on:fresh)
+        // Wait for a stable readback. The app can rebuild the list while
+        // keeping the combo box, or move the field as its dialog resizes.
+        var previous:[AppHit]?,confirmed:[AppHit]?,last:UISnapshot?
+        for pass in 0..<7 {
+            try await Task.sleep(nanoseconds:pass<2 ? 105_000_000 : 180_000_000)
+            let next=try await observe(attempts:1)
+            guard next.label==fresh.label,next.frame==fresh.frame,
+                  let current=next.linkedFilter(value:query),current.id==field.id,current.label==field.label,
+                  current.linkedList==field.linkedList,current.form.dialog==field.form.dialog else {throw DesktopProblem.stale}
+            last=next
+            let rows=next.linkedMatches(query,field:current).filter{!old.contains($0.text)}
+            if !rows.isEmpty && previous==rows {confirmed=rows;break}
+            previous=rows
+        }
+        guard let last,let current=last.linkedFilter(value:query),!driver.canUseSearchMenu else {throw DesktopProblem.stale}
+        try await check()
+        try await driver.restoreFilter(current,query:query,on:last)
+        guard let rows=confirmed else {
+            return .handoff("No verified matches in \(app.name)’s search suggestions.",nil)
+        }
+        return .matches(rows,"Search results · \(app.name) · Quick search")
+    }
+
+    private func search(_ query:String,start:UISnapshot) async throws -> Execution {
+        guard Grounding.transferable(query),query.utf8.count<=500,!Privacy.sensitive(query) else {throw DesktopProblem.occupied}
+        if let group=start.resultScope(for:query) {
+            let current=AppHit.visible(query,in:start,resultsOnly:true,group:group)
+            if !current.isEmpty {return .matches(current,"Search results · \(app.name)")}
+        }
+        if start.reportsNoResults(for:query) {return .matches([],"No matches in \(app.name)")}
+        let visible=AppHit.visible(query,in:start,resultsOnly:false)
+        func fallback(_ reason:String) -> Execution {
+            if !visible.isEmpty {return .matches(visible,"Visible in \(app.name) · Current window only")}
+            return .handoff(reason,nil)
+        }
+        func searchField(_ s:UISnapshot) -> UIControl? {
+            let fields=s.inputs.filter { $0.isSearchInput && s.containsVisible($0) }
+            guard fields.count == 1,let field=fields.first else {return nil}
+            if field.key=="query" && s.inputs.count != 1 {return nil}
+            return field
+        }
+        var previous:CompletedSearch?
+        var state=start
+        if start.linkedFilter(value:"")==nil && !start.inputs.contains(where:{$0.isSearchInput && start.containsVisible($0)}) {
+            if let button=start.searchLauncher {
+                previous=CompletedSearch(start,launcher:button)
+                let launchedFrom=previous
+                state=try await advance(.click(button),start){ s in
+                    if s.linkedFilter(value:"") != nil {return true}
+                    guard let f=searchField(s) else {return false}
+                    return f.isBlank || launchedFrom == nil || launchedFrom?.canReplace(f,in:s)==true
+                }
+            } else if driver.canUseSearchMenu {
+                let menus=try await driver.read(menu:["*"])
+                try bind(menus)
+                guard driver.canUseSearchMenu,menus.label==start.label,menus.frame==start.frame else {throw DesktopProblem.stale}
+                if let item=menus.searchMenuItem,!menus.inputs.contains(where:{$0.isSearchInput && menus.containsVisible($0)}) {
+                    state=try await advance(.click(item),menus){searchField($0) != nil}
+                }
             }
         }
-        guard visible(state) else { return .handoff("Open clipboard history in \(app.name).",phrase) }
-        if phrase.isEmpty {return .opened}
-        guard let field = Self.editor(state,[#"\b(filter|search|find)\b"#]), field.isBlank,
-              !field.label.has(#"\b(commands?|apps?|applications?)\b"#) else {
-            return .handoff("Leave the clipboard search field empty and try again.",phrase)
+        if let linked=state.linkedFilter(value:"") {return try await filter(query,field:linked,state:state)}
+        guard let field=searchField(state) else {return fallback("No accessible search field in \(app.name).")}
+        func empty(_ s:UISnapshot,group:String? = nil) -> Bool {
+            s.controls.contains { n in !n.editable && s.containsVisible(n) &&
+                (group == nil || n.form.results == group) &&
+                (n.form.results != nil || n.form.search != nil) &&
+                n.isEmptySearchNotice }
         }
-        return try await enter(phrase,in:field,at:state)
+        let originalRows=AppHit.visible(query,in:state,resultsOnly:true)
+        func evidence(_ s:UISnapshot) -> Execution? {
+            let current=searchField(s)
+            let verified=current.map { $0.value.clean==query.clean && !$0.truncated && $0.role==field.role && $0.label==field.label } == true
+            let titled=s.label.captures(#"^(?:search )?results for\s*:?\s*(.+)$"#)?[1]==query.clean
+            let group=s.resultScope(for:query)
+            if s.reportsNoResults(for:query) {return .matches([],"No matches in \(self.app.name)")}
+            guard verified || titled || group != nil else {return nil}
+            let rows=AppHit.visible(query,in:s,resultsOnly:!titled,group:group)
+            let fresh=rows.filter {!originalRows.contains($0)}
+            if !fresh.isEmpty || (!rows.isEmpty && field.value.clean==query.clean) {
+                return .matches(rows,"Search results · \(app.name)")
+            }
+            if empty(s,group:group) && (!empty(state) || field.value.clean==query.clean) {
+                return .matches([],"No matches in \(app.name)")
+            }
+            return nil
+        }
+        if !field.isBlank && previous?.canReplace(field,in:state) != true {
+            if field.value==query.clean {
+                if let result=evidence(state) {return result}
+                // A previous run may have left the exact query in a search
+                // popup. Only an explicit, scoped completion can resume it.
+                if let action=Submission.make(.search,field:field,text:query,in:state),
+                   action.button?.form.suggestions != nil {
+                    return try await once(action,in:state,evidence:evidence)
+                }
+            }
+            return fallback("The search field in \(app.name) already has text. I left it alone.")
+        }
+        try await check()
+        let fresh=try await driver.read(menu:[])
+        guard fresh.pid==expectedPID,fresh.window==state.window,searchField(fresh)==field else {return .handoff("The search field changed.",nil)}
+        do {
+            let (typed,verified)=try await fill(query,field:field,state:fresh,previous:previous)
+            if let already=evidence(typed) {return already}
+            let settled=try await observe(attempts:3) { s in
+                evidence(s) != nil || Submission.make(.search,field:verified,text:query,in:s) != nil
+            }
+            if let results=evidence(settled) {return results}
+            guard let submit=Submission.make(.search,field:verified,text:query,in:settled) else {
+                return fallback("Query entered. \(app.name) didn’t expose results or a verified search action.")
+            }
+            return try await once(submit,in:settled,evidence:evidence)
+        } catch is CancellationError {throw CancellationError()}
+        catch let error as OnebarError where error==DesktopProblem.stale || error==DesktopProblem.focusChanged {throw error}
+        catch {return fallback("I couldn’t verify a background search in \(app.name).")}
     }
 }

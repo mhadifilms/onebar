@@ -87,7 +87,7 @@ enum WebRunner {
         if let browser {
             try await Task.sleep(nanoseconds:400_000_000)
             if let pid = await Desktop.currentPID(browser),
-               let driver = try? await Desktop.transport(browser,pid:pid,allowStart:false) {
+               let driver = try? await Desktop.transport(browser,pid:pid) {
                 for _ in 0..<3 {
                     try Task.checkCancellation()
                     if let page = try? await driver.read(menu:[]),page.pid == pid {

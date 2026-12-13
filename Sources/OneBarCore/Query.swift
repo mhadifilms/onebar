@@ -37,9 +37,22 @@ struct LocalQuery {
     var filename: String?
     var location: URL?
     var isFolderShortcut = false
+    var wantsContents = false
+    var contentTerms:[String] {
+        guard !privateQuery, path == nil, filename == nil, !isFolderShortcut,
+              focus == nil || focus == .file, kind != "folder", kind != "link" else {return []}
+        if let literal = exactPhrase?.norm, literal.count >= 3, literal.utf8.count <= 128 {return [literal]}
+        var seen = Set<String>()
+        let terms = keywords.filter { $0.count >= 2 && $0.utf8.count <= 80 && seen.insert($0).inserted }
+        guard terms.count >= 2 || (focus == .file && (terms.first?.count ?? 0) >= 3) else {return []}
+        return Array(terms.prefix(6))
+    }
+    var searchesCopiedImages:Bool {
+        focus == .file && kind == "image" && location == nil && filename == nil && path == nil && !privateQuery && !contentTerms.isEmpty
+    }
     var canAskJev: Bool {
-        !privateQuery && focus != .emoji && focus != .clipboard && path == nil && filename == nil && !raw.isEmpty && raw.count <= 420 &&
-            SelectionReference.parse(raw) == nil &&
+        !privateQuery && focus != .emoji && focus != .clipboard && !wantsContents && path == nil && filename == nil && !raw.isEmpty && raw.count <= 420 &&
+            SelectionReference.parse(raw) == nil && !raw.has(#"\b(?:contact|proof)\s*sheet\b"#) &&
             !(raw.has(#"\b(?:ask|tell|msg|message|send|add|create|prompt|dm|text|ping|post|share)\b"#) &&
               raw.has(#"\b(?:this|(?:the|my) (?:selected|current))\b"#))
     }
@@ -68,9 +81,13 @@ struct LocalQuery {
 
     init(_ raw: String, catalog: Catalog, suggested: Route? = nil) {
         self.raw = raw.clean
-        let s = raw.folded.clean
+        let input = raw.folded.clean
+        // Quoted text is data, never an app, a date, or a type filter.
+        let quote = input.has(#"^(?:emoji|emoticon|symbol)\b"#) ? nil : input.captures(#"["“]([^"”]{3,})["”]"#)
+        let s = quote.map { input.replacing($0[0].re,with:" ") } ?? input
         privateQuery = Privacy.sensitive(raw)
-        let symbolRequest = EmojiIndex.requestsSymbol(s)
+        let symbolRequest = EmojiIndex.requestsSymbol(s) &&
+            !s.has(#"\b(?:screenshots?|images?|files?|videos?|pdfs?|documents?)\b.*\b(?:says?|saying|with|containing|showing|mentions?)\b"#)
         // Some long, numbered shortcodes resemble credentials. Only accept a
         // complete, bundled name or shortcode here, never an arbitrary token.
         // Explicit symbols stay local, including ones called "credit card".
@@ -78,6 +95,8 @@ struct LocalQuery {
             privateQuery = false
         }
         var content = s
+        let video = s.has(#"\b(?:videos?|vids?|movies?|(?:screen )?recordings?|footage|screencasts?|mp4|mov)\b|\bclips? (?:of|where|showing|that shows)\b"#)
+        let body = s.has(#"\b(?:inside|contents? of|contain(?:s|ing)?|mentions?|mentioning|mentioned|talk(?:s|ing|ed) about|reads?|says?|saying|shows|showing|caption(?:ed)?|subtitles?|on screen|words?|text in|has the (?:phrase|line))\b"#)
         let pathText = raw.clean.replacing(#"^(?:open|show|find)\s+"#)
         if pathText.hasPrefix("/") || pathText.hasPrefix("~/") || pathText == "~" {
             path = pathText
@@ -85,12 +104,15 @@ struct LocalQuery {
         }
         else if privateQuery { focus = .file }
         else if symbolRequest { focus = .emoji }
-        else if s.has(#"\b(clipboard|(?:i |we )?(?:copied|pasted)|clips?|copy history|(?:did|do) (?:i|we) (?:just )?(?:copy|paste))\b|^clip[: ]"#) ||
+        else if s.has(#"\b(clipboard|(?:i |we )?(?:copied|pasted)|copy history|(?:did|do) (?:i|we) (?:just )?(?:copy|paste))\b|^clip:"#) ||
+            (!video && s.has(#"\bclips?\b"#)) ||
             (s.has(#"^(?:(?:show|find|get)(?: me)? )?(?:the |that |last |latest |my |recent )*(?:[\p{L}\d.-]+ ){0,3}(?:links?|urls?) from "#) &&
              !s.has(#"^(?:search|google|open|browse|look up|ask|message|send|post|add|new|create)\b"#) &&
              catalog.sourcePrefix(in:s) != nil) { focus = .clipboard }
         else if s.has(#"\b(files?|pdfs?|docs?|folders?|spreadsheet|presentation|screenshots?|pictures?|meme|photos?|images?|downloads?|documents?|on (?:my )?(?:computer|mac|desktop))\b"#) { focus = .file }
-        else if s.has(#"\b(?:videos?|movies?)\b"#) && s.has(#"\b(?:my|saved|downloaded|yesterday|today|recorded|(?:past|last) (?:week|month)|ago)\b"#) { focus = .file }
+        else if video && (body || quote != nil || s.has(#"\b(?:find|my|saved|downloaded|yesterday|today|recorded|recordings?|footage|where|(?:past|last) (?:week|month)|ago)\b"#)) { focus = .file }
+        else if quote != nil && (s.isEmpty || s.has(#"^(?:show|find|locate|look for|search for)(?: me)?$"#)) {focus = .file}
+        else if s.has(#"\b(?:search|look|find) (?:for .+ )?(?:inside|within)\b|\bfile contents\b"#) {focus = .file}
         if path == nil, !privateQuery,focus != .clipboard,focus != .emoji {
             let folders = Self.folders.joined(separator:"|")
             if let f = s.captures("^(?:(?:show|open|go to|visit) )?(?:my )?("+folders+")(?: folder)?$"),
@@ -102,15 +124,13 @@ struct LocalQuery {
                 content = content.replacing(f[0].re+"$")
             }
         }
-        if path == nil, !privateQuery, !isFolderShortcut, focus != .clipboard, focus != .emoji,
+        if path == nil, !privateQuery, !isFolderShortcut, focus != .clipboard, focus != .emoji, quote == nil,
            let file = Self.localFilename(content, catalog:catalog) {
             filename = file
             focus = .file
         }
         if focus == nil, let suggested, [.clipboard,.file,.emoji].contains(suggested) { focus = suggested }
-        if let m = content.captures(#"["“]([^"”]{3,})["”]"#) ?? content.captures(#"\b(?:says?|saying|reads?|text(?:ed)?|caption(?:ed)?)\s+(.+)$"#) {
-            exactPhrase = m[1].replacing(#"[?!.]+$"#)
-        }
+        if let quote {exactPhrase = quote[1].clean}
         if s.has(#"\b(?:last|yester)day\b"#) { age = 1...1 }
         else if s.has(#"\btoday\b"#) { age = 0...0 }
         else if s.has(#"\b(?:past|last)\s+week\b"#) { age = 1...14 }
@@ -123,7 +143,7 @@ struct LocalQuery {
         // Folder names such as "Pictures" describe the location, not a type filter.
         if content.has(#"\b(reference frames?|frames?|screenshots?|photos?|pictures?|images?|meme|png|jpg|heic)\b"#) { kind = "image" }
         if content.has(#"\b(?:links?|urls?|websites?|youtube|youtu\.be|vimeo)\b"#) { kind = "link" }
-        else if content.has(#"\b(?:videos?|vids?|mov|mp4|clips? of)\b"#) { kind = "movie" }
+        else if content.has(#"\b(?:videos?|vids?|movies?|mov|mp4|recordings?|footage|screencasts?)\b|\bclips? (?:of|where|showing|that shows)\b"#) { kind = "movie" }
         else if content.has(#"\bpdfs?\b"#) { kind = "pdf" }
         else if content.has(#"\bfolders?\b"#) { kind = "folder" }
         youtube = s.has(#"\byoutube\b|youtu\.be"#)
@@ -142,20 +162,26 @@ struct LocalQuery {
             content = content.replacing(#"\b(?:last|latest|most recent|downloads?)\b"#,with:" ")
         }
         isPersonal = privateQuery || focus != nil || s.has(#"\b(?:my|saved|wrote|bookmarked|wear(?:i)?ng|grade|remember|someone|downloaded)\b"#)
-        content = content.replacing(#"\b((?:i |we )?(?:copied|pasted)|clip(?:board)?(?: history)?|emoji[s]?|emoticons?|smileys?|files?|pictures?|photos?|images?|meme|screenshot[s]?|vid(?:eo)?s?|links?|folders?|pdfs?|youtube|url|documents?|saved|downloaded|today|yesterday|(?:\d+|some|a few|last|past|several)?\s*(?:day|week|month|year)s?(?: ago| back)?|(?:\d+)(?:th|st|nd|rd) grade)\b"#, with:" ")
+        content = content.replacing(#"\b((?:i |we )?(?:copied|pasted)|clip(?:board)?(?: history)?|files?|pictures?|photos?|images?|meme|screenshot[s]?|vid(?:eo)?s?|links?|folders?|pdfs?|youtube|url|documents?|saved|downloaded|today|yesterday|(?:\d+|some|a few|last|past|several)?\s*(?:day|week|month|year)s?(?: ago| back)?|(?:\d+)(?:th|st|nd|rd) grade)\b"#, with:" ")
         content = content.replacing(#"^(?:can you |please )?(?:find|show|locate|look for|search for|search|open|give me|where(?:'s| is))(?:\s+|$)(?:me )?"#)
         if privateQuery { content = content.replacing(#"\b(?:my|for|browser)\b"#,with:" ") }
+        if focus == .file || focus == .clipboard {
+            if exactPhrase == nil, let m = content.captures(#"\b(?:says?|saying|reads?|text(?:ed)?|caption(?:ed)?|(?:the )?words?)\s+(?!in\b|on\b|from\b)(.+)$"#) {
+                exactPhrase = m[1].replacing(#"[?!.]+$"#)
+            }
+            wantsContents = !privateQuery && filename == nil && path == nil && !isFolderShortcut &&
+                (body || quote != nil || kind == "image" || kind == "movie" || s.has(#"\b(?:about|had|with|in it)\b"#))
+            if wantsContents {
+                content = content.replacing(#"\b(?:inside|within|contents?(?: of)?|contain(?:s|ing)?|mentions?|mentioning|mentioned|talk(?:s|ing|ed) about|reads?|shows?|showing|said|had|has|have|in it|on screen|(?:the )?(?:text|words?|phrase|line|caption)|(?:screen )?recordings?|movies?|footage|screencasts?|docs?|subtitles?|where (?:he|she|they|we))\b"#,with:" ")
+            }
+            if video {content = content.replacing(#"\bclips?\b"#,with:" ")}
+            if let quote {content += " " + quote[1]}
+        }
         let drop = Set(["a","to","from","my","some","was","in","of","about","i","it","is","me","the","that","an","for","on","with","and","saying","says","please","its","this","where","at","back","wearng","wearing","called","named"])
         let tokens = content.words.filter { !drop.contains($0) }
         keywords = Array(tokens.prefix(10))
         keyphrase = (filename ?? exactPhrase ?? (focus == nil ? s : tokens.joined(separator:" "))).clean
         if focus == .emoji { keyphrase = EmojiIndex.term(s) }
-    }
-    var legacyPhrase: String {
-        if let exactPhrase { return exactPhrase }
-        if youtube { return "youtu" }
-        if kind == "image" { return "image" }
-        return keyphrase
     }
 }
 

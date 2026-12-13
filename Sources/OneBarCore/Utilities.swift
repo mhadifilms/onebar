@@ -82,6 +82,16 @@ struct DesktopApp: Hashable, Sendable {
         self.key = name.norm
         let split = name.replacingOccurrences(of: #"([a-z])([A-Z])"#, with: "$1 $2", options: .regularExpression).norm
         var alt = [key, split, key.replacingOccurrences(of:" ", with:"")] + aliases.map(\.norm)
+        // Installed display names and bundle names often differ by a version
+        // suffix, product edition or publisher. Keep the full aliases as well.
+        for alias in alt {
+            let stem=alias.replacing(#"(?:\s+(?:20\d\d|beta|preview|nightly|dev|canary))+$"#)
+            if stem.count>=4 {alt.append(stem)}
+            if let first=key.words.first,stem.hasPrefix(first+" "),stem.words.count>=3,
+               aliases.contains(where:{!$0.norm.hasPrefix(first+" ") && stem.contains($0.norm) && $0.norm.count>=4}) {
+                alt.append(String(stem.dropFirst(first.count+1)))
+            }
+        }
         if let last = key.words.last, browser, last.count > 2, key.words.count == 2,
            !["beta","nightly","dev","browser","bridge","testing"].contains(last) { alt.append(last) }
         if let first = key.words.first, key.words.count == 2, ["beta","nightly","pro","dev"].contains(key.words.last ?? ""), first.count >= 4 { alt.append(first) }
@@ -111,6 +121,7 @@ struct DesktopApp: Hashable, Sendable {
 struct Catalog: Sendable {
     let apps: [DesktopApp]
     let defaultBrowser: DesktopApp?
+    var runningPaths=Set<String>()
     var browsers: [DesktopApp] { apps.filter(\.isBrowser) }
 
     private static let installRoots = Set(FileManager.default.urls(for:.applicationDirectory,
@@ -176,8 +187,16 @@ struct Catalog: Sendable {
             let aliases = [file, b.object(forInfoDictionaryKey:"CFBundleName") as? String ?? ""]
             apps.append(DesktopApp(name, url:url, id:id, browser: handlerIDs.contains(id) || url == defaultURL, aliases: aliases))
         }
+        let byName=Dictionary(grouping:apps,by:\.key)
+        // Several yearly releases can have the same display name. Keep
+        // the visible version in suggestions and in every review.
+        apps=apps.map { app in
+            let file=app.url.deletingPathExtension().lastPathComponent
+            guard (byName[app.key]?.count ?? 0)>1,file.norm != app.key else {return app}
+            return DesktopApp(file,url:app.url,id:app.bundleID,browser:app.isBrowser,aliases:app.names)
+        }
         return Catalog(apps: apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending },
-                       defaultBrowser: apps.first { $0.url == defaultURL })
+                       defaultBrowser: apps.first { $0.url == defaultURL },runningPaths:regularPaths)
     }
 
     func matching(_ raw: String, limit: Int = 4) -> [(DesktopApp,Int)] {

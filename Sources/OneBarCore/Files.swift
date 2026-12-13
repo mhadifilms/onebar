@@ -10,6 +10,9 @@ struct FileHit {
     let modified: Date?
     var preview: CGImage? = nil
     var completion:String? = nil
+    var evidence:String? = nil
+    var source:ContentReader.Source? = nil
+    var time:Double? = nil
     var row: Suggestion {
         if sensitive {
             let id = Data(SHA256.hash(data:Data(url.path.utf8))).base64EncodedString()
@@ -20,7 +23,13 @@ struct FileHit {
         let folder = (url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
         let date = modified.map { " · " + $0.formatted(.relative(presentation:.named)) } ?? ""
         var item = Suggestion(.file(url,protected:false),score,"file:"+url.path,url.lastPathComponent,
-                              folder+date,icon:"doc",app:url,completion:completion)
+                              evidence ?? (folder+date),icon:"doc",app:url,completion:completion)
+        item.contentSource=source
+        if source?.file.revealOnly == true {item.row.verb="Reveal"}
+        if source?.kind == .movie, let time {
+            item.previewTime=time
+            item.row.verb="Preview"
+        }
         if let preview { item.row.thumbnail = NSImage(cgImage:preview,size:.zero) }
         return item
     }
@@ -145,7 +154,9 @@ struct FolderScan {
               let attrs = try? url.resourceValues(forKeys:[.isRegularFileKey,.isAliasFileKey,.isDirectoryKey,.isPackageKey,.isExecutableKey]),
               attrs.isAliasFile != true else { return false }
         if attrs.isDirectory == true { return attrs.isPackage != true }
-        return attrs.isRegularFile == true && attrs.isExecutable != true
+        var st=stat()
+        return attrs.isRegularFile == true && attrs.isExecutable != true &&
+            lstat(url.path,&st)==0 && st.st_mode & S_IFMT == S_IFREG && st.st_mode & 0o6111 == 0
     }
     static func predicate(_ q:LocalQuery, terms:[String]) -> NSPredicate {
         if !q.privateQuery,let name = q.filename {
@@ -169,9 +180,12 @@ struct FolderScan {
             }
             var branches: [NSPredicate] = [strict.count == 1 ? strict[0] : NSCompoundPredicate(andPredicateWithSubpredicates:strict)]
             if !q.privateQuery {
-                let phrase = q.exactPhrase ?? terms.joined(separator:" ")
-                if phrase.count > 3 && (q.focus == .file || terms.count > 1) {
-                    branches.append(NSPredicate(format:"kMDItemTextContent ==[cd] %@", "*" + phrase.replacing(#"[*?\\]"#) + "*"))
+                if !q.contentTerms.isEmpty {
+                    // Spotlight indexes tokens. A single wildcarded sentence misses
+                    // remembered words on different lines, or in a different order.
+                    let words=q.contentTerms.flatMap(\.words)
+                    let body=words.prefix(10).map { NSPredicate(format:"kMDItemTextContent ==[cd] %@", $0) }
+                    if !body.isEmpty {branches.append(body.count == 1 ? body[0] : NSCompoundPredicate(andPredicateWithSubpredicates:body))}
                 }
                 if q.exactPhrase != nil { branches.append(strict[0]) }
                 if q.kind == "image",terms.count >= 2 {
@@ -194,10 +208,10 @@ struct FolderScan {
 
     /// Shared by interactive path completion and filename search. Reading directory
     /// entries does not require opening the files or building a second file index.
-    nonisolated private static func enumerate(_ roots:[URL],depth:Int,limit:Int,seconds:Double,protectedNames:Bool = false,
+    nonisolated static func enumerate(_ roots:[URL],depth:Int,limit:Int,seconds:Double,protectedNames:Bool = false,locations:SearchLocations = SearchLocations(),forDecoding:Bool=false,
                                               match:(URL,URLResourceValues)->Int?) -> FolderScan {
         let keys:Set<URLResourceKey> = [.isRegularFileKey,.isDirectoryKey,.isSymbolicLinkKey,.isAliasFileKey,
-            .isPackageKey,.contentModificationDateKey,.isExecutableKey,.isHiddenKey,.volumeIsLocalKey,.isUbiquitousItemKey]
+            .isPackageKey,.contentModificationDateKey,.isExecutableKey,.isHiddenKey,.volumeIsLocalKey,.isUbiquitousItemKey,.fileSizeKey]
         let started = ProcessInfo.processInfo.systemUptime
         var left = limit, scan = FolderScan()
         let options:FileManager.DirectoryEnumerationOptions = depth == 1
@@ -205,7 +219,7 @@ struct FolderScan {
            : [.skipsHiddenFiles,.skipsPackageDescendants]
         for directory in roots {
             let root = directory.standardizedFileURL
-            guard !Task.isCancelled, left > 0, root.isFileURL, allowed(root),
+            guard !Task.isCancelled, left > 0, root.isFileURL, !locations.isExcluded(root), allowed(root),
                   FileManager.default.isReadableFile(atPath:root.path),
                   root.resolvingSymlinksInPath().path == root.path,
                   let info = try? root.resourceValues(forKeys:keys),info.isDirectory == true,info.isAliasFile != true,
@@ -218,7 +232,7 @@ struct FolderScan {
                 if Task.isCancelled {return FolderScan()}
                 if left <= 0 || ProcessInfo.processInfo.systemUptime - started > seconds {scan.limited = true;left = 0;break}
                 left -= 1
-                guard let attributes = try? file.resourceValues(forKeys:keys),attributes.isSymbolicLink != true,
+                guard !locations.isExcluded(file),let attributes = try? file.resourceValues(forKeys:keys),attributes.isSymbolicLink != true,
                       attributes.isAliasFile != true,attributes.isHidden != true,attributes.isPackage != true,
                       attributes.volumeIsLocal != false,depth == 1 || attributes.isUbiquitousItem != true else {
                     iterator.skipDescendants();continue
@@ -231,7 +245,12 @@ struct FolderScan {
                         iterator.skipDescendants(); continue
                     }
                     if protectedNames {continue}
-                } else if attributes.isExecutable == true || attributes.isRegularFile != true { continue }
+                } else {
+                    guard attributes.isRegularFile == true else {continue}
+                    if attributes.isExecutable == true {
+                        guard forDecoding,let kind=ContentReader.Kind(file),kind == .image || kind == .movie else {continue}
+                    }
+                }
                 guard allowed(file) else {continue}
                 scan.checked += 1
                 guard let score = match(file,attributes), protectedNames || folder || !Privacy.sensitiveFilename(file) else {continue}
@@ -242,9 +261,10 @@ struct FolderScan {
         return scan
     }
 
-    nonisolated static func pathMatches(_ path:String) -> [FileHit] {
+    nonisolated static func pathMatches(_ path:String,locations:SearchLocations = SearchLocations()) -> [FileHit] {
         guard !path.hasPrefix("//"),!path.split(separator:"/").contains(".."),!Privacy.sensitive(path) else {return []}
-        let url = URL(fileURLWithPath:(path as NSString).expandingTildeInPath)
+        let url = URL(fileURLWithPath:(path as NSString).expandingTildeInPath,isDirectory:path.hasSuffix("/"))
+        guard !locations.isExcluded(url) else {return []}
         let permitted = [FileManager.default.homeDirectoryForCurrentUser.path,"/Users/Shared","/Volumes","/Applications"]
         if path == "~" {return [FileHit(url:url,score:165,sensitive:false,modified:nil,completion:"~/")]}
         let trailing = path.hasSuffix("/")
@@ -252,7 +272,7 @@ struct FolderScan {
         let p = parent.standardizedFileURL.path
         guard permitted.contains(where:{p == $0 || p.hasPrefix($0+"/")}) else {return []}
         let fragment = trailing ? "" : url.lastPathComponent.folded
-        let hits = enumerate([parent],depth:1,limit:2000,seconds:0.6) { file,_ in
+        let hits = enumerate([parent],depth:1,limit:2000,seconds:0.6,locations:locations) { file,_ in
             let name = file.lastPathComponent.folded
             guard fragment.isEmpty || name.contains(fragment) else {return nil}
             return name == fragment ? 170 : name.hasPrefix(fragment) ? 122 : 90
@@ -276,9 +296,9 @@ struct FolderScan {
         return [LocalQuery.folder("pictures")]
     }
 
-    nonisolated static func names(_ q:LocalQuery,in folders:[URL],terms:[String]) -> [FileHit] {
+    nonisolated static func names(_ q:LocalQuery,in folders:[URL],terms:[String],locations:SearchLocations = SearchLocations()) -> [FileHit] {
         guard !q.privateQuery,!terms.isEmpty,!folders.isEmpty else {return []}
-        return scanNames(q,in:folders,terms:terms).matches
+        return scanNames(q,in:folders,terms:terms,locations:locations).matches
     }
 
     nonisolated static func offersFolder(_ q:LocalQuery) -> Bool {
@@ -289,21 +309,21 @@ struct FolderScan {
 
     /// Only called after an explicit folder choice. The normal fallback above
     /// never visits private matches. These are always locked, including ⌥Return.
-    nonisolated static func selectedFolder(_ folder:URL,query q:LocalQuery) -> FolderScan {
+    nonisolated static func selectedFolder(_ folder:URL,query q:LocalQuery,locations:SearchLocations = SearchLocations()) -> FolderScan {
         guard offersFolder(q) else {return FolderScan()}
-        var result = scanNames(q,in:[folder],terms:terms(q))
+        var result = scanNames(q,in:[folder],terms:terms(q),locations:locations)
         if result.matches.count > LocalQuery.matchLimit {result.limited = true}
         result.matches = merged([],result.matches)
         return result
     }
 
-    nonisolated private static func scanNames(_ q:LocalQuery,in folders:[URL],terms:[String]) -> FolderScan {
+    nonisolated private static func scanNames(_ q:LocalQuery,in folders:[URL],terms:[String],locations:SearchLocations) -> FolderScan {
         let now = Calendar.current.startOfDay(for:Date())
         let wanted = q.keyphrase.norm
         let type: UTType? = ["image":UTType.image,"movie":.movie,"pdf":.pdf,"folder":.folder][q.kind ?? ""]
         let words = terms.map(\.norm).filter { !$0.isEmpty }
         guard !words.isEmpty else {return FolderScan()}
-        return enumerate(folders,depth:4,limit:2500,seconds:0.6,protectedNames:q.privateQuery) { file,info in
+        return enumerate(folders,depth:4,limit:2500,seconds:0.6,protectedNames:q.privateQuery,locations:locations) { file,info in
             if q.privateQuery {
                 let stem = file.deletingPathExtension().lastPathComponent
                 guard matchesPrivateName(stem,query:q,descriptors:terms) else {return nil}
@@ -340,24 +360,26 @@ struct FolderScan {
         return Array(hits.filter {seen.insert($0.url.standardizedFileURL.path).inserted}.prefix(LocalQuery.matchLimit))
     }
 
-    func search(_ q:LocalQuery, update:@escaping ([FileHit])->Void) {
+    func search(_ q:LocalQuery, locations:SearchLocations = SearchLocations(), update:@escaping ([FileHit])->Void) {
         stop()
         if let path = q.path, !q.privateQuery {
             running = true
             deadline = Task { @MainActor in
-                let job = Task.detached(priority:.userInitiated) {Self.pathMatches(path)}
+                let job = Task.detached(priority:.userInitiated) {Self.pathMatches(path,locations:locations)}
                 let items = await withTaskCancellationHandler(operation:{await job.value},onCancel:{job.cancel()})
                 if Task.isCancelled {return}
-                self.running = false; self.deadline = nil; update(items)
+                self.running = false; self.deadline = nil; update(items.filter{!locations.isExcluded($0.url)})
             }
             return
         }
+        if let location=q.location,locations.isExcluded(location) {update([]);return}
         let terms = Self.terms(q)
         guard q.focus != .emoji, q.focus != .clipboard,
               (!terms.isEmpty || (!q.privateQuery && q.kind != nil) || Self.recentFiles(q)), q.raw.count >= 2 else { update([]); return }
         let query = NSMetadataQuery()
         query.notificationBatchingInterval = 0.07
-        query.searchScopes = q.location.map { [$0] as [Any] } ?? [NSMetadataQueryUserHomeScope]
+        let extras=locations.included.filter { !locations.isExcluded($0) && !SearchLocations.contains(locations.home,$0) }
+        query.searchScopes = q.location.map { [$0] as [Any] } ?? ([NSMetadataQueryUserHomeScope] as [Any] + extras)
         query.predicate = Self.predicate(q,terms:terms)
         query.sortDescriptors = [NSSortDescriptor(key:"kMDItemFSContentChangeDate",ascending:false)]
         self.active = query; running = true
@@ -367,13 +389,13 @@ struct FolderScan {
         var metadataDone = false, localDone = folders.isEmpty
         let publish: (Bool)->Void = { [weak self] timeout in
             guard let self,self.generation == stamp,self.running else {return}
-            let matches = Self.merged(metadata,local)
+            let matches = Self.merged(metadata,local.filter{!locations.isExcluded($0.url)})
             if timeout || (metadataDone && localDone) { self.stop() }
             update(matches)
         }
         if !folders.isEmpty {
             fallback = Task { @MainActor [weak self] in
-                let job = Task.detached(priority:.utility) {Self.names(q,in:folders,terms:terms)}
+                let job = Task.detached(priority:.utility) {Self.names(q,in:folders,terms:terms,locations:locations)}
                 let hits = await withTaskCancellationHandler(operation:{await job.value},onCancel:{job.cancel()})
                 guard !Task.isCancelled,let self,self.generation == stamp else {return}
                 local = hits; localDone = true; self.fallback = nil
@@ -386,19 +408,26 @@ struct FolderScan {
             var found = [FileHit]()
             var seen = Set<URL>()
             let key = q.keyphrase.norm
+            let bodyTerms = q.contentTerms
             let vector = !q.privateQuery && terms.count > 1 ? Potion.shared?.encode(key) : nil
             for i in 0..<min(query.resultCount,400) {
                 guard let item = query.result(at:i) as? NSMetadataItem, let path = item.value(forAttribute:"kMDItemPath") as? String else { continue }
-                let url = URL(fileURLWithPath:path)
-                guard Self.allowed(url), Self.relevant(url,query:q), seen.insert(url).inserted else { continue }
+                let url = URL(fileURLWithPath:path,isDirectory:false)
+                guard !locations.isExcluded(url), Self.allowed(url), Self.relevant(url,query:q), seen.insert(url).inserted else { continue }
                 let n = url.deletingPathExtension().lastPathComponent.norm
                 if q.privateQuery && !Self.matchesPrivateName(n,query:q,descriptors:terms) {continue}
-                if q.kind == "image", q.exactPhrase != nil {
-                    let metadata = ["kMDItemTitle","kMDItemDescription","kMDItemKeywords"].compactMap { k -> String? in
+                // Spotlight can match a body without returning its text. Only
+                // identify that branch when metadata could not explain the hit.
+                var bodyMatch = false
+                if !bodyTerms.isEmpty && !terms.allSatisfy({ n.contains($0) }) {
+                    let visible = (n + " " + ["kMDItemDisplayName","kMDItemTitle","kMDItemDescription","kMDItemKeywords"].compactMap { k -> String? in
                         let v = item.value(forAttribute:k)
                         return (v as? String) ?? (v as? [String])?.joined(separator:" ")
-                    }.joined(separator:" ")
-                    guard Self.matchesCaptionHints(n+" "+metadata,query:q) else {continue}
+                    }.joined(separator:" ")).folded
+                    let hintOnly = q.kind == "image" && terms.count >= 2 && terms.contains { n.contains($0) }
+                    bodyMatch = !hintOnly && !terms.allSatisfy { visible.contains($0) }
+                        && !(q.exactPhrase.map { visible.contains($0) } ?? false)
+                    if !bodyMatch && !Self.matchesCaptionHints(visible,query:q) {continue}
                 }
                 var score = q.focus == .file ? 86 : 43
                 if let name=q.filename,url.lastPathComponent.folded == name.folded { score += 78 }
@@ -410,12 +439,17 @@ struct FolderScan {
                     score += Int(12 * max(0,Weights.dot(vector,fileVector)))
                 }
                 if q.privateQuery { score += 60 }
+                // Spotlight can confirm the words without exposing a passage
+                // or their order. Put verified exact snippets ahead of these.
+                let separateWords=bodyMatch && (q.exactPhrase?.words.count ?? 0)>1
+                if bodyMatch {score = max(score,separateWords ? 91 : q.focus == .file ? 120 : 77)}
                 if let phrase = q.exactPhrase, n.contains(phrase.norm) { score += 40 }
                 let sensitive = q.privateQuery || Privacy.sensitiveFilename(url)
-                    || Privacy.sensitive(url.deletingLastPathComponent().lastPathComponent.norm)
+                    || Privacy.sensitive(url.deletingLastPathComponent().path.norm)
                 if !q.privateQuery && sensitive {continue}
                 found.append(FileHit(url:url,score:score,sensitive:sensitive,
-                                     modified:item.value(forAttribute:"kMDItemFSContentChangeDate") as? Date))
+                                     modified:item.value(forAttribute:"kMDItemFSContentChangeDate") as? Date,
+                                     evidence:bodyMatch ? (separateWords ? "Contents · Matching words · " : "Contents · Spotlight · ") + url.deletingLastPathComponent().lastPathComponent : nil))
                 if terms.isEmpty && found.count >= LocalQuery.matchLimit { break }
             }
             query.enableUpdates()

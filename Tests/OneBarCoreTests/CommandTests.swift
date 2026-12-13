@@ -22,6 +22,23 @@ func planned(_ text:String,hint:Route? = nil) -> [Suggestion] {
 
 final class CommandTests:XCTestCase {
     func testAppRequests() throws {
+        let one=DesktopApp("Frame Studio 2026",id:"org.example.one",aliases:["Frame Studio"])
+        let two=DesktopApp("Frame Studio 2027",id:"org.example.two",aliases:["Frame Studio"])
+        func variants(_ paths:Set<String>,text:String="frame studio add marker")->[Suggestion] {
+            let catalog=Catalog(apps:[one,two],defaultBrowser:nil,runningPaths:paths)
+            return Planner(catalog:catalog).suggestions(text,local:LocalQuery(text,catalog:catalog))
+        }
+        for paths:Set<String> in [[],[one.url.path,two.url.path]] {
+            let choices=variants(paths)
+            XCTAssertEqual(choices.count,2)
+            for choice in choices {
+                guard case .complete(let command)=choice.action else {XCTAssertTrue(false);continue}
+                guard case .ui(let target,.choose("add marker"))=variants(paths,text:command).first?.action else {XCTAssertTrue(false,command);continue}
+                XCTAssertEqual(choice.row.application,target.url)
+            }
+        }
+        guard case .ui(let active,.choose("add marker"))=variants([two.url.path]).first?.action else {XCTAssertTrue(false);return}
+        XCTAssertEqual(active,two)
         let direct = URL(fileURLWithPath:"/Applications/Studio.app")
         let personal = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Studio.app")
         let nested = URL(fileURLWithPath:"/Applications/Studio/Helpers/Agent.app")
